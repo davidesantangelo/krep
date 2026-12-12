@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-12
+
+### CLI
+
+- Search multiple files, directories and stdin in one invocation. Directory operands recurse automatically. With no paths, search the current directory interactively or read redirected input.
+- Add smart case (`-S`), file types (`-t TYPE`, `-T TYPE`, `--type-list`), ordered `-g` file globs, `--files`, `--max-depth`, NUL-delimited path lists (`-0`), byte columns and filename controls (`-H`, `-I`).
+- Read nested `.gitignore` files by default. Rooted patterns and patterns containing slashes resolve against the containing directory. `--no-ignore` disables ignore files and built-in path exclusions.
+- Accept options among operands, `-j N` and `--threads N` for workers, and `-V` for version information. Existing numeric `-t N`, `-v`, literal defaults and JSON record types are supported.
+
+### Search and output
+
+- Accelerate ASCII case-insensitive literals with bounded SIMD pair filtering. Skip empty vector blocks on sparse searches.
+- Share compiled multi-pattern and regex matchers across files. Batch directory searches across workers and keep each file's output together. Single-worker searches collect matches directly.
+- Stream quiet single-literal stdin searches across input chunks. Buffered stdin searches use explicit byte lengths, including text after embedded NUL bytes.
+- Remove redundant sorting and per-line match limits from text formatting. Write contiguous JSON text in bulk, escape invalid UTF-8 bytes and preserve original byte offsets.
+- Extend the release benchmark with output-checked ripgrep comparisons, directory traversal, case-insensitive literals, POSIX regex and an optional real text corpus.
+
 ## [3.1.0] - 2026-09-16
 
 ### Performance

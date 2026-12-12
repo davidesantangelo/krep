@@ -24,6 +24,19 @@ static bool word_byte(unsigned char c)
            (c >= '0' && c <= '9') || c == '_';
 }
 
+static unsigned char ascii_lower(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool reference_equal(const char *a, const char *b, size_t length, bool sensitive)
+{
+    for (size_t i = 0; i < length; ++i)
+        if (sensitive ? a[i] != b[i] : ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+    return true;
+}
+
 static uint64_t reference_search(const search_params_t *p, const char *text,
                                  size_t n, match_position_t *positions)
 {
@@ -33,7 +46,7 @@ static uint64_t reference_search(const search_params_t *p, const char *text,
     {
         if (i && text[i - 1] == '\n')
             ++line;
-        if (memcmp(text + i, p->pattern, p->pattern_len) != 0)
+        if (!reference_equal(text + i, p->pattern, p->pattern_len, p->case_sensitive))
             continue;
         size_t end = i + p->pattern_len;
         if (p->whole_word && ((i && word_byte((unsigned char)text[i - 1])) ||
@@ -71,6 +84,7 @@ void run_simd_regression_tests(void)
         char *pattern = pattern_mapping + page * 2 - length;
         for (size_t j = 0; j < length; ++j)
             pattern[j] = (char)('a' + j % 3);
+        if (length % 4 == 0) pattern[0] = '[';
         // Exercise a zero byte in the pattern, including in a filter position.
         if (length % 7 == 0) pattern[length - 1] = '\0';
         search_params_t p = {.pattern = pattern, .pattern_len = length,
@@ -90,28 +104,33 @@ void run_simd_regression_tests(void)
             simd_avx512_search,
 #endif
         };
-        for (size_t n = 0; n <= length + 128 && ok; ++n)
+        for (size_t n = 0; n <= length + 640 && ok; n += n < length + 128 ? 1 : 17)
         {
             // Alternate a guard immediately after the text and before it.
             char *text = (n % 2) ? mapping + page * 2 - n : mapping + page;
             for (size_t j = 0; j < n; ++j)
             {
-                static const char alphabet[] = "abc _\n\0\xff";
+                static const char alphabet[] = "ABCabc{[ _\n\0\xff";
                 text[j] = alphabet[next_random() % (sizeof(alphabet) - 1)];
             }
             if (n >= length)
             {
                 size_t start = next_random() % (n - length + 1);
-                memcpy(text + start, pattern, length);
+                for (size_t j = 0; j < length; ++j)
+                {
+                    unsigned char c = (unsigned char)pattern[j];
+                    text[start + j] = c >= 'a' && c <= 'z' ? (char)(c - 32) : (char)c;
+                }
                 memcpy(text + n - length, pattern, length);
             }
-            for (size_t mode = 0; mode < 4 && ok; ++mode)
+            for (size_t mode = 0; mode < 8 && ok; ++mode)
             {
+                p.case_sensitive = (mode & 4) == 0;
                 p.whole_word = (mode & 1) != 0;
                 p.count_lines_mode = (mode & 2) != 0;
                 p.track_positions = !p.count_lines_mode;
                 p.max_count = limits[(n + mode) % 4];
-                match_position_t expected[256];
+                match_position_t expected[704];
                 uint64_t wanted = reference_search(&p, text, n, expected);
                 for (size_t f = 0; f < sizeof(functions) / sizeof(functions[0]); ++f)
                 {

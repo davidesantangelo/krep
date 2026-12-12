@@ -38,8 +38,6 @@
 // Add forward declaration for is_repetitive_pattern here
 static bool is_repetitive_pattern(const char *pattern, size_t pattern_len);
 
-// Forward declaration for ensure_line_buffer_capacity
-static bool ensure_line_buffer_capacity(char **buffer_ptr, size_t *capacity_ptr, size_t current_pos, size_t needed);
 // Submit multiple tasks in one lock/unlock roundtrip.
 static bool thread_pool_submit_batch(thread_pool_t *pool, void *(*func)(void *), void **args, int count);
 double get_time(void);
@@ -81,7 +79,7 @@ double get_time(void);
 #define LARGE_FILE_THRESHOLD (64 * 1024 * 1024) // 64MB threshold for advanced optimizations
 #define SINGLE_THREAD_FILE_SIZE_THRESHOLD MIN_CHUNK_SIZE
 #define ADAPTIVE_THREAD_FILE_SIZE_THRESHOLD 0
-#define VERSION "3.1.0"
+#define VERSION "4.0.0"
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -110,20 +108,26 @@ const size_t SIMD_MAX_PATTERN_LEN = 0;
 static bool color_output_enabled KREP_UNUSED = false;
 static bool only_matching = false; // -o flag
 static bool force_no_simd = false;
-static bool use_gitignore = false;         // --gitignore flag
+static bool use_gitignore = true;         // --gitignore flag
 static const char *algo_override = NULL;   // --algo option
 static atomic_bool global_match_found_flag = false; // Used in recursive search
 static atomic_bool madvise_warning_emitted = false;   // Suppress repeated madvise warnings
 static bool show_line_numbers = false;
+static bool show_column = false;
+static bool show_filename = true;
 static bool quiet_mode = false;
 static bool files_with_matches_mode = false;
 static bool files_without_match_mode = false;
 static bool stats_enabled = false;
 static bool include_hidden = false;
+static bool list_files = false;
+static bool null_paths = false;
+static size_t max_depth = SIZE_MAX;
 static size_t context_before = 0;
 static size_t context_after = 0;
 static const char *include_globs[MAX_GLOB_PATTERNS];
 static size_t include_glob_count = 0;
+static bool has_positive_glob = false;
 static const char *exclude_globs[MAX_GLOB_PATTERNS];
 static size_t exclude_glob_count = 0;
 
@@ -478,37 +482,45 @@ static int compare_match_positions(const void *a, const void *b)
     return 0;
 }
 
-// Helper function to safely append data to a batch buffer
-// Modifies the current write pointer and batch position pointer
-static inline void safe_append_to_batch(char **current_write_ptr_ptr, char *batch_buffer_end, size_t *batch_pos_ptr, size_t batch_buffer_size, const char *data, size_t data_len)
+// Valid UTF-8 can be copied verbatim to JSON. Escape each invalid byte as
+// U+00xx and keep all reported offsets relative to the original input bytes.
+static size_t utf8_sequence_length(const unsigned char *s, size_t n)
 {
-    char *current_write_ptr = *current_write_ptr_ptr;
-    size_t available_space = batch_buffer_end - current_write_ptr;
-
-    if (data_len <= available_space)
-    {
-        memcpy(current_write_ptr, data, data_len);
-        *current_write_ptr_ptr += data_len; // Update the caller's pointer
-    }
-    else
-    {
-        // Handle buffer overflow scenario (truncate)
-        if (available_space > 0)
-        {
-            memcpy(current_write_ptr, data, available_space);
-            *current_write_ptr_ptr += available_space; // Update the caller's pointer
-        }
-        // Mark buffer as full by setting the position to the size
-        *batch_pos_ptr = batch_buffer_size;
-    }
+    unsigned char first = s[0];
+    if (first < 0xc2 || first > 0xf4)
+        return 0;
+    size_t length = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+    if (n < length || (first == 0xe0 && s[1] < 0xa0) ||
+        (first == 0xed && s[1] >= 0xa0) || (first == 0xf0 && s[1] < 0x90) ||
+        (first == 0xf4 && s[1] >= 0x90))
+        return 0;
+    for (size_t i = 1; i < length; ++i)
+        if ((s[i] & 0xc0) != 0x80)
+            return 0;
+    return length;
 }
 
 static void json_write_escaped(FILE *out, const char *data, size_t len)
 {
     fputc('"', out);
+    size_t start = 0;
     for (size_t i = 0; i < len; ++i)
     {
         unsigned char c = (unsigned char)data[i];
+        if (c >= 0x80)
+        {
+            size_t sequence = utf8_sequence_length((const unsigned char *)data + i, len - i);
+            if (sequence)
+            {
+                i += sequence - 1;
+                continue;
+            }
+        }
+        else if (c >= 0x20 && c != '"' && c != '\\')
+            continue;
+        if (i > start)
+            fwrite(data + start, 1, i - start, out);
+        start = i + 1;
         switch (c)
         {
         case '"':
@@ -533,13 +545,12 @@ static void json_write_escaped(FILE *out, const char *data, size_t len)
             fputs("\\t", out);
             break;
         default:
-            if (c < 0x20)
-                fprintf(out, "\\u%04x", c);
-            else
-                fputc(c, out);
+            fprintf(out, "\\u%04x", c);
             break;
         }
     }
+    if (len > start)
+        fwrite(data + start, 1, len - start, out);
     fputc('"', out);
 }
 
@@ -591,24 +602,11 @@ static size_t context_start_for_line(const char *text, size_t line_start, size_t
     return start;
 }
 
-static size_t context_end_for_line(const char *text, size_t text_len, size_t line_end, size_t after)
-{
-    size_t end = line_end;
-    for (size_t i = 0; i < after && end < text_len; ++i)
-    {
-        size_t next_line_start = (end < text_len && text[end] == '\n') ? end + 1 : end;
-        if (next_line_start >= text_len)
-            break;
-        end = find_line_end(text, text_len, next_line_start);
-    }
-    return end;
-}
-
-static void print_text_prefix(const char *filename, size_t line_number, bool is_context)
+static void print_text_prefix(const char *filename, size_t line_number, size_t column, bool is_context)
 {
     const char separator = is_context ? '-' : ':';
 
-    if (filename)
+    if (show_filename && filename)
     {
         if (color_output_enabled)
         {
@@ -626,7 +624,7 @@ static void print_text_prefix(const char *filename, size_t line_number, bool is_
         }
     }
 
-    if (show_line_numbers || context_before > 0 || context_after > 0)
+    if (only_matching || show_line_numbers || context_before > 0 || context_after > 0)
     {
         if (color_output_enabled)
             fputs(KREP_COLOR_LINE_NUMBER, stdout);
@@ -648,6 +646,8 @@ static void print_text_prefix(const char *filename, size_t line_number, bool is_
     {
         fputs(KREP_COLOR_TEXT, stdout);
     }
+    if (show_column && !is_context)
+        printf("%zu:", column);
 }
 
 static void print_text_line_with_matches(const char *filename,
@@ -659,9 +659,9 @@ static void print_text_line_with_matches(const char *filename,
                                          size_t match_count,
                                          bool is_context)
 {
-    print_text_prefix(filename, line_number, is_context);
+    print_text_prefix(filename, line_number, match_count ? matches[0].start_offset - line_start + 1 : 1, is_context);
 
-    if (is_context || match_count == 0)
+    if (!color_output_enabled || is_context || match_count == 0)
     {
         fwrite(text + line_start, 1, line_end - line_start, stdout);
         if (color_output_enabled)
@@ -725,7 +725,7 @@ static void print_count_result(const char *filename, uint64_t count)
     {
         print_json_count_result(filename, count);
     }
-    else if (filename)
+    else if (show_filename && filename)
     {
         printf("%s:%" PRIu64 "\n", filename, count);
     }
@@ -733,6 +733,19 @@ static void print_count_result(const char *filename, uint64_t count)
     {
         printf("%" PRIu64 "\n", count);
     }
+}
+
+static void print_path(const char *filename)
+{
+    if (list_files && output_mode == OUTPUT_JSONL)
+    {
+        fputs("{\"type\":\"path\",\"path\":", stdout);
+        json_write_escaped(stdout, filename, strlen(filename));
+        fputs("}\n", stdout);
+        return;
+    }
+    fputs(filename, stdout);
+    fputc(null_paths ? '\0' : '\n', stdout);
 }
 
 static void print_file_list_result(const char *filename, int result_code)
@@ -751,7 +764,7 @@ static void print_file_list_result(const char *filename, int result_code)
         }
         else
         {
-            puts(filename);
+            print_path(filename);
         }
     }
 }
@@ -863,20 +876,6 @@ static printable_line_t *build_printable_lines(const char *text,
     return lines;
 }
 
-static size_t copy_line_matches(const match_result_t *result,
-                                const printable_line_t *line,
-                                match_position_t *out,
-                                size_t out_capacity)
-{
-    size_t copied = 0;
-    uint64_t end_index = line->first_match_index + line->match_count;
-    for (uint64_t i = line->first_match_index; i < end_index && copied < out_capacity; ++i)
-    {
-        out[copied++] = result->positions[i];
-    }
-    return copied;
-}
-
 static size_t print_contextual_matching_items(const char *filename,
                                               const char *text,
                                               size_t text_len,
@@ -896,7 +895,6 @@ static size_t print_contextual_matching_items(const char *filename,
     bool emitted_any_line = false;
     size_t next_match_line = 0;
     line_cursor_t cursor = {.line_number = 1};
-    match_position_t line_matches[2048];
 
     for (size_t i = 0; i < printable_count;)
     {
@@ -907,7 +905,7 @@ static size_t print_contextual_matching_items(const char *filename,
         }
 
         size_t block_start = context_start_for_line(text, lines[i].start, context_before);
-        size_t block_end = context_end_for_line(text, text_len, lines[i].end, context_after);
+        size_t trailing = 0;
 
         if (block_start < last_output_next_start)
             block_start = last_output_next_start;
@@ -918,21 +916,25 @@ static size_t print_contextual_matching_items(const char *filename,
         }
 
         size_t line_start = block_start;
-        while (line_start < text_len && line_start <= block_end)
+        while (line_start < text_len && (line_start <= lines[i].start || trailing))
         {
             size_t line_end = find_line_end(text, text_len, line_start);
             while (next_match_line < printable_count && lines[next_match_line].start < line_start)
                 next_match_line++;
 
             bool is_match_line = (next_match_line < printable_count && lines[next_match_line].start == line_start);
+            const match_position_t *line_matches = NULL;
             size_t match_count = 0;
             if (is_match_line)
             {
-                match_count = copy_line_matches(result, &lines[next_match_line], line_matches,
-                                                sizeof(line_matches) / sizeof(line_matches[0]));
+                line_matches = result->positions + lines[next_match_line].first_match_index;
+                match_count = lines[next_match_line].match_count;
+                trailing = context_after;
                 items_printed++;
                 next_match_line++;
             }
+            else if (trailing)
+                --trailing;
 
             print_text_line_with_matches(filename,
                                          text,
@@ -1025,6 +1027,7 @@ static size_t print_json_matching_items(const char *filename,
         fputs(",\"matches\":[", stdout);
 
         uint64_t end_index = lines[i].first_match_index + lines[i].match_count;
+        bool wrote_match = false;
         for (uint64_t j = lines[i].first_match_index; j < end_index; ++j)
         {
             size_t start = result->positions[j].start_offset;
@@ -1033,8 +1036,9 @@ static size_t print_json_matching_items(const char *filename,
                 end = lines[i].end;
             if (start < lines[i].start || start >= end)
                 continue;
-            if (j > lines[i].first_match_index)
+            if (wrote_match)
                 fputc(',', stdout);
+            wrote_match = true;
             printf("{\"column_start\":%zu,\"column_end\":%zu,\"byte_start\":%zu,\"byte_end\":%zu}",
                    start - lines[i].start + 1,
                    end - lines[i].start + 1,
@@ -1048,720 +1052,62 @@ static size_t print_json_matching_items(const char *filename,
     return printable_count;
 }
 
-static inline bool checked_add_size(size_t *value, size_t addend)
+size_t print_matching_items(const char *filename, const char *text, size_t text_len,
+                            const match_result_t *result, const search_params_t *params)
 {
-    if (*value > SIZE_MAX - addend)
-        return false;
-    *value += addend;
-    return true;
-}
-
-size_t print_matching_items(const char *filename, const char *text, size_t text_len, const match_result_t *result, const search_params_t *params)
-{
-    // Basic validation: No results, no text, or zero matches means nothing to print.
-    if (!result || !text || result->count == 0)
+    if (!result || !text || !result->count || quiet_mode || files_with_matches_mode || files_without_match_mode)
         return 0;
-
-    if (quiet_mode || files_with_matches_mode || files_without_match_mode)
-        return 0;
-
     if (output_mode == OUTPUT_JSONL)
         return print_json_matching_items(filename, text, text_len, result, params);
-
-    if (!only_matching && (show_line_numbers || context_before > 0 || context_after > 0))
+    if (!only_matching && (context_before || context_after))
         return print_contextual_matching_items(filename, text, text_len, result, params);
 
-    size_t items_printed_count = 0;
-    size_t max_count = params->max_count; // Get max_count from params
-
-    // Get global configuration values
-    extern bool only_matching;        // External variable declared in krep.h
-    extern bool color_output_enabled; // External variable declared in krep.h
-
-// --- Setup enhanced buffering ---
-// Use a larger stdout buffer than default to reduce syscalls
-#define STDOUT_BUFFER_SIZE (8 * 1024 * 1024) // 8MB stdout buffer
-    static char stdout_buf[STDOUT_BUFFER_SIZE];
-    static bool stdout_buffer_initialized = false;
-    if (!stdout_buffer_initialized)
+    line_cursor_t cursor = {.line_number = 1};
+    size_t printed = 0;
+    for (uint64_t i = 0; i < result->count && printed < params->max_count;)
     {
-        setvbuf(stdout, stdout_buf, _IOFBF, STDOUT_BUFFER_SIZE);
-        stdout_buffer_initialized = true;
-    }
+        const match_position_t *match = &result->positions[i++];
+        size_t start = match->start_offset;
+        if (start >= text_len || match->end_offset < start)
+            continue;
 
-// --- Preallocate reusable line buffer for formatting ---
-#define LINE_BUFFER_INITIAL_SIZE (512 * 1024) // Start with 512KB
-    char *line_buffer = malloc(LINE_BUFFER_INITIAL_SIZE);
-    if (!line_buffer)
-    {
-        perror("malloc failed for line buffer");
-        return 0;
-    }
-    size_t line_buffer_capacity = LINE_BUFFER_INITIAL_SIZE;
+        if (only_matching || show_line_numbers)
+            advance_line_cursor(&cursor, text, start);
+        else
+            cursor.line_start = find_line_start(text, text_len, start);
 
-// --- Preallocate match position storage ---
-#define MAX_MATCHES_PER_LINE 2048 // Doubled from original to handle more dense matches
-    static match_position_t line_match_positions[MAX_MATCHES_PER_LINE];
-
-    // --- Precompute constant string lengths ---
-    // Cache color codes and their lengths for better performance
-    const char *color_filename = KREP_COLOR_FILENAME;
-    const char *color_reset = KREP_COLOR_RESET;
-    const char *color_separator = KREP_COLOR_SEPARATOR;
-    const char *color_line_number = KREP_COLOR_LINE_NUMBER;
-    const char *color_text = KREP_COLOR_TEXT;
-    const char *color_match = KREP_COLOR_MATCH;
-
-    // Precompute lengths to avoid repeated strlen calls
-    size_t len_color_reset = color_output_enabled ? strlen(color_reset) : 0;
-    size_t len_color_line_number = color_output_enabled ? strlen(color_line_number) : 0;
-    size_t len_color_text = color_output_enabled ? strlen(color_text) : 0;
-    size_t len_color_match = color_output_enabled ? strlen(color_match) : 0;
-
-    // ========================================================================
-    // --- Mode: Only Matching Parts (-o) ---
-    // ========================================================================
-    if (only_matching)
-    {
-// Use a larger batch buffer for aggregating output before system calls
-#define O_BATCH_BUFFER_SIZE (8 * 1024 * 1024) // 8MB batch buffer (doubled from original)
-        static char o_batch_buffer[O_BATCH_BUFFER_SIZE];
-        size_t o_batch_pos = 0; // Current position in the batch buffer
-
-        // --- Fast line number tracking ---
-        // Precompute newline positions for faster line number calculation
-        size_t *newline_positions = NULL;
-        size_t num_newlines = 0;
-        size_t newline_capacity = 0;
-
-        // Only precompute newline positions if we have more than a threshold number of matches
-        if (result->count > 10)
+        if (only_matching)
         {
-            // Count newlines first to allocate properly
-            for (size_t i = 0; i < text_len; i++)
-            {
-                if (text[i] == '\n')
-                    num_newlines++;
-            }
-
-            // This cache is optional: use the existing incremental fallback
-            // when its size cannot be represented.
-            if (num_newlines <= (SIZE_MAX / sizeof(*newline_positions)) - 1)
-            {
-                newline_capacity = num_newlines + 1; // +1 for the implicit newline at the end
-                newline_positions = malloc(newline_capacity * sizeof(*newline_positions));
-
-                // Populate the array if allocation succeeded
-                if (newline_positions)
-                {
-                    size_t idx = 0;
-                    for (size_t i = 0; i < text_len; i++)
-                    {
-                        if (text[i] == '\n')
-                        {
-                            newline_positions[idx++] = i;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Precompute the filename prefix string (including colors if enabled)
-        char filename_prefix[PATH_MAX + 64] = ""; // Extra space for colors/separator
-        size_t filename_prefix_len = 0;
-        if (filename)
-        {
+            print_text_prefix(filename, cursor.line_number, start - cursor.line_start + 1, false);
             if (color_output_enabled)
+                fputs(KREP_COLOR_MATCH, stdout);
+            size_t end = match->end_offset < text_len ? match->end_offset : text_len;
+            while (start < end)
             {
-                filename_prefix_len = snprintf(filename_prefix, sizeof(filename_prefix), "%s%s%s%s:",
-                                               color_filename, filename, color_reset, color_separator);
-            }
-            else
-            {
-                filename_prefix_len = snprintf(filename_prefix, sizeof(filename_prefix), "%s:", filename);
-            }
-
-            // Safety check on filename_prefix length
-            if (filename_prefix_len <= 0 || filename_prefix_len >= sizeof(filename_prefix))
-            {
-                filename_prefix_len = (sizeof(filename_prefix) > 1) ? sizeof(filename_prefix) - 1 : 0;
-                if (filename_prefix_len > 0)
-                {
-                    filename_prefix[filename_prefix_len] = '\0';
-                }
-                else
-                {
-                    filename_prefix_len = 0;
-                }
-            }
-        }
-
-        // --- Process matches in batches for better performance ---
-        size_t current_line_number = 1;
-        size_t last_scanned_offset = 0;
-        size_t last_newline_idx = 0;
-
-        // Pre-allocate a static buffer for line numbers to avoid repeated format calls
-        char lineno_buffer[32]; // Large enough for any reasonable line number
-
-        // Iterate through all matches in order
-        for (uint64_t i = 0; i < result->count; i++)
-        {
-            // Check max_count limit before processing each match
-            if (max_count != SIZE_MAX && items_printed_count >= max_count)
-            {
-                break; // Stop processing if limit is reached
-            }
-
-            size_t start = result->positions[i].start_offset;
-            size_t end = result->positions[i].end_offset;
-
-            // Validation and bounds checking
-            if (start >= text_len || start > end)
-            {
-                continue; // Skip invalid match
-            }
-            if (end > text_len)
-            {
-                end = text_len; // Clamp end offset
-            }
-            size_t len = end - start;
-
-            // --- Optimized Line Number Calculation ---
-            // Faster line number calculation using precomputed newline positions when available
-            if (newline_positions && num_newlines > 0)
-            {
-                // Binary search to find the position in the newlines array
-                size_t left = 0;
-                size_t right = num_newlines - 1;
-
-                // Find the first newline position greater than start
-                while (left <= right)
-                {
-                    size_t mid = left + (right - left) / 2;
-                    if (newline_positions[mid] < start)
-                    {
-                        left = mid + 1;
-                    }
-                    else
-                    {
-                        if (mid == 0 || newline_positions[mid - 1] < start)
-                        {
-                            last_newline_idx = mid;
-                            break;
-                        }
-                        right = mid - 1;
-                    }
-                }
-
-                // Line number is the index of the first newline after start, plus 1
-                // (or the count of newlines before start, plus 1)
-                if (last_newline_idx > 0 && newline_positions[last_newline_idx - 1] >= start)
-                {
-                    last_newline_idx--;
-                }
-                current_line_number = last_newline_idx + 1;
-            }
-            else
-            {
-                // Fallback: Count newlines in the segment from last position to current match
-                if (start > last_scanned_offset)
-                {
-                    const char *scan_ptr = text + last_scanned_offset;
-                    const char *end_scan_ptr = text + start;
-
-                    // Fast newline counting with memchr
-                    while (scan_ptr < end_scan_ptr)
-                    {
-                        const void *newline_found = memchr(scan_ptr, '\n', end_scan_ptr - scan_ptr);
-                        if (newline_found)
-                        {
-                            current_line_number++;
-                            scan_ptr = (const char *)newline_found + 1;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-            last_scanned_offset = start; // Update for next iteration
-
-            // Format line number into a temporary buffer
-            int lineno_len = snprintf(lineno_buffer, sizeof(lineno_buffer), "%zu:", current_line_number);
-            if (lineno_len <= 0 || (size_t)lineno_len >= sizeof(lineno_buffer))
-            {
-                strcpy(lineno_buffer, "ERR:");
-                lineno_len = 4;
-            }
-
-            // Calculate the total size required in the batch buffer for this entry
-            // Note: This is an estimate; actual size might differ slightly if newlines are replaced.
-            size_t required_estimate = filename_prefix_len + lineno_len + len + 1; // +1 for newline
-            if (color_output_enabled)
-            {
-                required_estimate += len_color_line_number + len_color_match + (len_color_reset * 2);
-            }
-
-            // Flush the batch buffer to stdout if the new entry won't fit (use estimate)
-            if (o_batch_pos + required_estimate > O_BATCH_BUFFER_SIZE)
-            {
-                if (fwrite(o_batch_buffer, 1, o_batch_pos, stdout) != o_batch_pos)
-                {
-                    perror("Error writing batch buffer to stdout (-o mode)");
-                    // Consider how to handle write errors; maybe break or return error count?
+                const char *newline = memchr(text + start, '\n', end - start);
+                size_t stop = newline ? (size_t)(newline - text) : end;
+                fwrite(text + start, 1, stop - start, stdout);
+                if (!newline)
                     break;
-                }
-                o_batch_pos = 0; // Reset batch buffer position
+                fputc(' ', stdout);
+                start = stop + 1;
             }
-
-            // --- Efficient append to batch buffer using direct pointer manipulation ---
-            char *current_write_ptr = o_batch_buffer + o_batch_pos;
-            char *batch_buffer_end = o_batch_buffer + O_BATCH_BUFFER_SIZE; // Boundary check
-
-            // 1. Copy filename prefix (if any)
-            if (filename_prefix_len > 0)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, filename_prefix, filename_prefix_len);
-            }
-
-            // 2. Copy line number
             if (color_output_enabled)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, color_line_number, len_color_line_number);
-            }
-            safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, lineno_buffer, lineno_len);
-            if (color_output_enabled)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, color_reset, len_color_reset);
-            }
-
-            // 3. Start color for match (if enabled)
-            if (color_output_enabled)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, color_match, len_color_match);
-            }
-
-            // 4. Copy the matched text, replacing internal newlines
-            const char *match_ptr = text + start;
-            for (size_t k = 0; k < len; ++k)
-            {
-                char current_char = match_ptr[k];
-                if (current_char == '\n')
-                {
-                    safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, " ", 1);
-                }
-                else
-                {
-                    safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, &current_char, 1);
-                }
-                // Check if buffer became full during character copy
-                if (o_batch_pos == O_BATCH_BUFFER_SIZE)
-                {
-                    break; // Stop copying this match if buffer full
-                }
-            }
-
-            // Check again if buffer became full during the loop
-            if (o_batch_pos == O_BATCH_BUFFER_SIZE)
-            {
-                // Flush here if needed, or let the outer loop handle it
-                continue; // Skip rest of processing for this match
-            }
-
-            // 5. End color for match (if enabled)
-            if (color_output_enabled)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, color_reset, len_color_reset);
-            }
-
-            // 6. Add newline (only if buffer not already full)
-            if (o_batch_pos < O_BATCH_BUFFER_SIZE)
-            {
-                safe_append_to_batch(&current_write_ptr, batch_buffer_end, &o_batch_pos, O_BATCH_BUFFER_SIZE, "\n", 1);
-            }
-
-            // Update batch buffer position based on the actual data written
-            if (o_batch_pos != O_BATCH_BUFFER_SIZE)
-            {
-                o_batch_pos = current_write_ptr - o_batch_buffer;
-            }
-            items_printed_count++;
+                fputs(KREP_COLOR_RESET, stdout);
+            fputc('\n', stdout);
         }
-
-        // Flush any remaining content in the batch buffer
-        if (o_batch_pos > 0)
+        else
         {
-            fwrite(o_batch_buffer, 1, o_batch_pos, stdout);
+            size_t end = find_line_end(text, text_len, start);
+            uint64_t first = i - 1;
+            while (i < result->count && result->positions[i].start_offset <= end)
+                ++i;
+            print_text_line_with_matches(filename, text, cursor.line_start, end, cursor.line_number,
+                                         match, (size_t)(i - first), false);
         }
-
-        // Free resources
-        if (newline_positions)
-        {
-            free(newline_positions);
-        }
+        ++printed;
     }
-    // ========================================================================
-    // --- Mode: Full Lines (Default) ---
-    // ========================================================================
-    else
-    {
-        size_t last_printed_line_start = SIZE_MAX; // Track the start offset of the last line printed
-
-        // Precompute the filename prefix string (including colors if enabled)
-        char filename_prefix[PATH_MAX + 64] = ""; // Extra space for colors/separator
-        size_t filename_prefix_len = 0;
-        if (filename)
-        {
-            if (color_output_enabled)
-            {
-                // Full line starts with filename, separator, then text color
-                filename_prefix_len = snprintf(filename_prefix, sizeof(filename_prefix), "%s%s%s%s:%s",
-                                               color_filename, filename, color_reset, color_separator, color_text);
-            }
-            else
-            {
-                filename_prefix_len = snprintf(filename_prefix, sizeof(filename_prefix), "%s:", filename);
-            }
-
-            // Safety check on filename_prefix length
-            if (filename_prefix_len <= 0 || filename_prefix_len >= sizeof(filename_prefix))
-            {
-                filename_prefix_len = (sizeof(filename_prefix) > 1) ? sizeof(filename_prefix) - 1 : 0;
-                if (filename_prefix_len > 0)
-                {
-                    filename_prefix[filename_prefix_len] = '\0';
-                }
-                else
-                {
-                    filename_prefix_len = 0;
-                }
-            }
-        }
-
-// --- Create a line batch buffer for full line mode ---
-// This buffer aggregates multiple formatted lines before writing to stdout
-#define LINE_BATCH_BUFFER_SIZE (8 * 1024 * 1024) // 8MB for batch output
-        static char line_batch_buffer[LINE_BATCH_BUFFER_SIZE];
-        size_t line_batch_pos = 0;
-
-        // Iterate through matches, processing line by line
-        uint64_t i = 0;
-        while (i < result->count)
-        {
-            // Check max_count limit before processing each line
-            if (max_count != SIZE_MAX && items_printed_count >= max_count)
-            {
-                break; // Stop processing if limit is reached
-            }
-
-            size_t first_match_start_on_line = result->positions[i].start_offset;
-
-            // Basic validation for the starting match offset
-            if (first_match_start_on_line >= text_len)
-            {
-                i++; // Skip invalid starting match
-                continue;
-            }
-
-            // Find the start of the line containing this match (optimization: use memrchr if available)
-            size_t line_start = find_line_start(text, text_len, first_match_start_on_line); // Use text instead of text_start
-
-            // Check if this line has already been printed in a previous iteration
-            if (line_start == last_printed_line_start)
-            {
-                // Efficiently skip all subsequent matches that start on this *same* line
-                // Find the end of the current line first
-                size_t current_line_end = find_line_end(text, text_len, line_start); // Use text instead of text_start
-                uint64_t i_before = i;
-                while (i < result->count && result->positions[i].start_offset < current_line_end)
-                {
-                    i++;
-                }
-
-                // A zero-length match can start exactly at current_line_end. In that case,
-                // the loop above consumes nothing and the outer loop would spin forever.
-                if (i == i_before)
-                    i++;
-
-                continue; // Move to the next potential new line
-            }
-
-            // Found a new line to process. Find its end boundary.
-            size_t line_end = find_line_end(text, text_len, line_start); // Use text instead of text_start
-
-            // --- Collect all matches that fall within this line ---
-            size_t line_match_count = 0;
-            uint64_t line_match_scan_idx = i; // Start scanning from the current match index
-
-            while (line_match_scan_idx < result->count)
-            {
-                size_t k_start = result->positions[line_match_scan_idx].start_offset;
-
-                // If the match starts at or after the end of the current line, we're done collecting for this line.
-                if (k_start >= line_end)
-                {
-                    break;
-                }
-
-                // Only consider matches that start *on* this line
-                if (k_start >= line_start)
-                {
-                    // Ensure we don't overflow the preallocated line_match_positions buffer
-                    if (line_match_count < MAX_MATCHES_PER_LINE)
-                    {
-                        size_t k_end = result->positions[line_match_scan_idx].end_offset;
-                        // Clamp match end to text length for safety
-                        if (k_end > text_len)
-                            k_end = text_len;
-
-                        // Store the match relative to the start of the text
-                        line_match_positions[line_match_count].start_offset = k_start;
-                        line_match_positions[line_match_count].end_offset = k_end;
-                        line_match_count++;
-                    }
-                    else
-                    {
-                        // Log warning if too many matches on one line
-                        fprintf(stderr, "Warning: Exceeded MAX_MATCHES_PER_LINE (%d) on line starting at offset %zu in %s\n",
-                                MAX_MATCHES_PER_LINE, line_start, filename ? filename : "<stdin>");
-                        // Stop collecting matches for this line, but process the ones found so far
-                        break;
-                    }
-                }
-
-                line_match_scan_idx++; // Move to the next potential match
-            }
-
-            // --- Pre-calculate required buffer size for the line ---
-            size_t max_required_size = filename_prefix_len;
-            size_t simulated_current_pos = line_start;
-            bool size_overflow = !checked_add_size(&max_required_size, 1);
-            if (color_output_enabled && filename_prefix_len == 0)
-                size_overflow |= !checked_add_size(&max_required_size, len_color_text);
-
-            for (size_t k = 0; k < line_match_count && !size_overflow; ++k)
-            {
-                size_t k_start = line_match_positions[k].start_offset;
-                size_t k_end = line_match_positions[k].end_offset;
-                if (k_start < line_start)
-                    k_start = line_start;
-                if (k_end > line_end)
-                    k_end = line_end;
-                if (k_start >= k_end)
-                    continue;
-                if (k_start > simulated_current_pos)
-                    size_overflow |= !checked_add_size(&max_required_size,
-                                                       k_start - simulated_current_pos);
-                if (color_output_enabled)
-                    size_overflow |= !checked_add_size(&max_required_size, len_color_match);
-                size_overflow |= !checked_add_size(&max_required_size, k_end - k_start);
-                if (color_output_enabled)
-                    size_overflow |= !checked_add_size(&max_required_size, len_color_text);
-                simulated_current_pos = k_end;
-            }
-            if (!size_overflow && simulated_current_pos < line_end)
-                size_overflow |= !checked_add_size(&max_required_size,
-                                                   line_end - simulated_current_pos);
-            if (!size_overflow && color_output_enabled)
-                size_overflow |= !checked_add_size(&max_required_size, len_color_reset);
-            if (size_overflow)
-            {
-                fprintf(stderr, "Error: Formatted line is too large to represent.\n");
-                i = line_match_scan_idx;
-                continue;
-            }
-
-            // --- Ensure line buffer capacity once ---
-            if (!ensure_line_buffer_capacity((char **)&line_buffer, &line_buffer_capacity, 0, max_required_size))
-            {
-                // Handle error: cannot allocate enough buffer space for the line
-                fprintf(stderr, "Error: Failed to ensure sufficient buffer capacity (%zu bytes) for line starting at offset %zu in %s\n",
-                        max_required_size, line_start, filename ? filename : "<stdin>");
-                // Skip processing this line and advance past its matches
-                i = line_match_scan_idx;
-                continue;
-            }
-
-            // --- Format the current line with highlighting ---
-            size_t buffer_pos = 0;                 // Current position in line_buffer
-            char *current_write_ptr = line_buffer; // Use a direct pointer
-
-            // Add filename prefix if applicable
-            if (filename_prefix_len > 0)
-            {
-                memcpy(current_write_ptr, filename_prefix, filename_prefix_len);
-                current_write_ptr += filename_prefix_len;
-            }
-            else if (color_output_enabled)
-            {
-                // If no filename, but color is on, start the line with the default text color
-                memcpy(current_write_ptr, color_text, len_color_text);
-                current_write_ptr += len_color_text;
-            }
-
-            // Iterate through the line, copying text segments and highlighted matches
-            size_t current_pos_on_line = line_start; // Track position within the original text
-            for (size_t k = 0; k < line_match_count; ++k)
-            {
-                size_t k_start = line_match_positions[k].start_offset;
-                size_t k_end = line_match_positions[k].end_offset;
-
-                // Clamp match boundaries strictly to the current line's boundaries
-                if (k_start < line_start)
-                    k_start = line_start;
-                if (k_end > line_end)
-                    k_end = line_end;
-                if (k_start >= k_end)
-                    continue; // Skip zero-length or invalid matches
-
-                // 1. Copy text segment BEFORE the current match
-                if (k_start > current_pos_on_line)
-                {
-                    size_t len_before = k_start - current_pos_on_line;
-                    memcpy(current_write_ptr, text + current_pos_on_line, len_before);
-                    current_write_ptr += len_before;
-                }
-
-                // 2. Copy the highlighted MATCH segment
-                size_t match_len = k_end - k_start;
-                if (color_output_enabled)
-                {
-                    memcpy(current_write_ptr, color_match, len_color_match);
-                    current_write_ptr += len_color_match;
-                }
-                memcpy(current_write_ptr, text + k_start, match_len);
-                current_write_ptr += match_len;
-                if (color_output_enabled)
-                {
-                    memcpy(current_write_ptr, color_text, len_color_text); // Switch back to text color after match
-                    current_write_ptr += len_color_text;
-                }
-
-                // Update the position marker within the original text line
-                current_pos_on_line = k_end;
-            }
-
-            // 3. Copy any remaining text AFTER the last match until the line end
-            if (current_pos_on_line < line_end)
-            {
-                size_t len_after = line_end - current_pos_on_line;
-                memcpy(current_write_ptr, text + current_pos_on_line, len_after);
-                current_write_ptr += len_after;
-            }
-
-            // 4. Add final color reset and newline character
-            if (color_output_enabled)
-            {
-                memcpy(current_write_ptr, color_reset, len_color_reset);
-                current_write_ptr += len_color_reset;
-            }
-            *current_write_ptr = '\n';
-            current_write_ptr++;
-
-            // Calculate final buffer position based on pointer arithmetic
-            buffer_pos = current_write_ptr - line_buffer;
-
-            // --- Efficient batch output handling ---
-            // Check if the newly formatted line fits in the batch buffer
-            if (line_batch_pos + buffer_pos > LINE_BATCH_BUFFER_SIZE)
-            {
-                // Flush the current batch buffer before adding the new line
-                if (fwrite(line_batch_buffer, 1, line_batch_pos, stdout) != line_batch_pos)
-                {
-                    perror("Error writing line batch buffer to stdout");
-                    // Consider how to handle this error; maybe stop processing?
-                }
-                line_batch_pos = 0; // Reset batch buffer position
-            }
-
-            // Copy formatted line to batch buffer (only if it fits after potential flush)
-            // This check prevents buffer overflow if a single line exceeds LINE_BATCH_BUFFER_SIZE
-            if (buffer_pos <= LINE_BATCH_BUFFER_SIZE)
-            {
-                memcpy(line_batch_buffer + line_batch_pos, line_buffer, buffer_pos);
-                line_batch_pos += buffer_pos;
-            }
-            else
-            {
-                // If a single line is too large, write it directly (or handle error)
-                fprintf(stderr, "Warning: Single line exceeds batch buffer size (%zu > %d). Writing directly.\n",
-                        buffer_pos, LINE_BATCH_BUFFER_SIZE);
-                if (fwrite(line_buffer, 1, buffer_pos, stdout) != buffer_pos)
-                {
-                    perror("Error writing oversized line directly to stdout");
-                }
-            }
-
-            // Update tracking variables
-            items_printed_count++;                // Increment after successfully printing/batching a line
-            last_printed_line_start = line_start; // Mark this line as printed
-
-            // Advance the main loop index 'i' past all matches processed for this line
-            i = line_match_scan_idx;
-            continue; // Continue to the next potential line
-        }
-
-        // Flush any remaining content in the line batch buffer
-        if (line_batch_pos > 0)
-        {
-            if (fwrite(line_batch_buffer, 1, line_batch_pos, stdout) != line_batch_pos)
-            {
-                perror("Error writing final line batch buffer to stdout");
-            }
-        }
-    }
-
-    // --- Cleanup ---
-    fflush(stdout);
-    free(line_buffer);
-
-    return items_printed_count;
-}
-
-// --- Utility Functions ---
-
-// Helper function to ensure a buffer has enough capacity, reallocating if needed.
-// Returns true on success, false on allocation failure.
-static bool ensure_line_buffer_capacity(char **buffer_ptr, size_t *capacity_ptr, size_t current_pos, size_t needed)
-{
-    if (current_pos + needed > *capacity_ptr)
-    {
-        size_t new_capacity = *capacity_ptr;
-        if (new_capacity == 0)
-        {
-            new_capacity = 1024; // Start with a reasonable size
-        }
-        // Double the capacity until it's large enough
-        while (new_capacity < current_pos + needed)
-        {
-            // Check for potential overflow before doubling
-            if (new_capacity > SIZE_MAX / 2)
-            {
-                // If doubling would overflow, try setting to the exact needed size + some buffer
-                // This is a last resort and might still fail if needed is too large
-                new_capacity = current_pos + needed + 1024;
-                if (new_capacity < current_pos + needed)
-                { // Check overflow again
-                    fprintf(stderr, "Error: Cannot allocate required buffer capacity (overflow).\n");
-                    return false;
-                }
-                break; // Exit loop after setting to required size
-            }
-            new_capacity *= 2;
-        }
-
-        char *new_buffer = realloc(*buffer_ptr, new_capacity);
-        if (!new_buffer)
-        {
-            perror("realloc failed for buffer");
-            return false;
-        }
-        *buffer_ptr = new_buffer;
-        *capacity_ptr = new_capacity;
-    }
-    return true;
+    return printed;
 }
 
 // Get monotonic time
@@ -1779,75 +1125,55 @@ double get_time(void)
 // Print usage information
 void print_usage(const char *program_name)
 {
-    bool style = isatty(STDOUT_FILENO);
-    const char *title = style ? KREP_COLOR_HELP_TITLE : "";
-    const char *section = style ? KREP_COLOR_HELP_SECTION : "";
-    const char *option = style ? KREP_COLOR_HELP_OPTION : "";
-    const char *muted = style ? KREP_COLOR_HELP_MUTED : "";
-    const char *reset = style ? KREP_COLOR_RESET : "";
-
-    printf("%skrep v%s%s\n", title, VERSION, reset);
-    printf("%sFast search with polished terminal output.%s\n\n", muted, reset);
-
-    printf("%sUsage%s\n", section, reset);
-    printf("  %s [OPTIONS] PATTERN [FILE | DIRECTORY]\n", program_name);
-    printf("  %s [OPTIONS] -e PATTERN [-e PATTERN...] [FILE | DIRECTORY]\n", program_name);
-    printf("  %s [OPTIONS] -f FILE [FILE | DIRECTORY]\n", program_name);
-    printf("  %s [OPTIONS] -s PATTERN STRING_TO_SEARCH\n", program_name);
-    printf("  %s [OPTIONS] PATTERN < FILE\n", program_name);
-    printf("  cat FILE | %s [OPTIONS] PATTERN\n\n", program_name);
-
-    printf("%sSearch%s\n", section, reset);
-    printf("  %s-i%s             Perform case-insensitive matching.\n", option, reset);
-    printf("  %s-e PATTERN%s     Specify pattern. Reusable for multiple patterns.\n", option, reset);
-    printf("  %s-f FILE%s        Read patterns from FILE (use '-' for stdin).\n", option, reset);
-    printf("  %s-E%s             Use POSIX Extended Regular Expressions.\n", option, reset);
-    printf("  %s-F%s             Use fixed strings (default unless -E).\n", option, reset);
-    printf("  %s-w%s             Match whole words only.\n\n", option, reset);
-
-    printf("%sScope & Performance%s\n", section, reset);
-    printf("  %s-r%s             Search directories recursively.\n", option, reset);
-    printf("  %s--glob=GLOB%s    Include only files matching GLOB (repeatable).\n", option, reset);
-    printf("  %s--exclude=GLOB%s Exclude paths matching GLOB (repeatable).\n", option, reset);
-    printf("  %s--hidden%s       Include hidden files and directories.\n", option, reset);
-    printf("  %s--gitignore%s    Respect .gitignore when used with -r.\n", option, reset);
-    printf("  %s--algo=ALGO%s    Force algorithm: auto (default), bm, kmp, bndm, two.\n", option, reset);
-    printf("  %s-t NUM%s         Set thread count (default: auto).\n", option, reset);
-    printf("  %s--no-simd%s      Disable SIMD acceleration.\n\n", option, reset);
-
-    printf("%sOutput & UX%s\n", section, reset);
-    printf("  %s-n%s             Show line numbers.\n", option, reset);
-    printf("  %s-A NUM%s         Show NUM lines after each matching line.\n", option, reset);
-    printf("  %s-B NUM%s         Show NUM lines before each matching line.\n", option, reset);
-    printf("  %s-C NUM%s         Show NUM lines of surrounding context.\n", option, reset);
-    printf("  %s-o%s             Print only matching parts, one per line.\n", option, reset);
-    printf("  %s-c%s             Print only match counts.\n", option, reset);
-    printf("  %s-l%s             Print files with matches.\n", option, reset);
-    printf("  %s-L%s             Print files without matches.\n", option, reset);
-    printf("  %s-q%s             Quiet mode; only set exit status.\n", option, reset);
-    printf("  %s--json%s         Emit JSON Lines for matches/counts/paths.\n", option, reset);
-    printf("  %s--stats%s        Print a compact search summary to stderr.\n", option, reset);
-    printf("  %s-m NUM%s         Stop after NUM matching lines per file.\n", option, reset);
-    printf("  %s-s%s             Search in STRING_TO_SEARCH.\n", option, reset);
-    printf("  %s--color[=WHEN]%s Color mode: always, never, auto (default).\n", option, reset);
-    printf("  %s-v%s             Show version information.\n", option, reset);
-    printf("  %s-h, --help%s     Show this help page.\n\n", option, reset);
-
-    printf("%sExit Status%s\n", section, reset);
-    printf("  0  match found\n");
-    printf("  1  no match found\n");
-    printf("  2  error\n\n");
-
-    printf("%sExamples%s\n", section, reset);
-    printf("  %s \"search term\" input.log\n", program_name);
-    printf("  %s -i -c ERROR large_log.txt\n", program_name);
-    printf("  %s -t 8 -o '[0-9]+' data.log | sort | uniq -c\n", program_name);
-    printf("  %s -E \"^[Ee]rror: .*failed\" system.log\n", program_name);
-    printf("  %s -r \"MyClass\" /path/to/project\n", program_name);
-    printf("  %s -r --gitignore --glob='*.c' \"TODO\" .\n", program_name);
-    printf("  %s --json -n \"panic\" app.log\n", program_name);
-    printf("  %s -e Error -e Warning app.log\n", program_name);
-    printf("  echo 'pattern' | %s -f - target.txt\n", program_name);
+    printf("krep %s - search files for literal strings or POSIX regular expressions\n\n", VERSION);
+    printf("Usage\n"
+           "  %s [OPTIONS] PATTERN [PATH ...]\n"
+           "  %s [OPTIONS] (-e PATTERN | -f FILE) ... [PATH ...]\n"
+           "  %s --files [OPTIONS] [PATH ...]\n"
+           "  %s [OPTIONS] -s PATTERN STRING\n\n",
+           program_name, program_name, program_name, program_name);
+    puts("Search\n"
+         "  -F, --fixed-strings      Match literals (default)\n"
+         "  -E                       Use POSIX extended regular expressions\n"
+         "  -e, --regexp PATTERN     Add a pattern (repeatable)\n"
+         "  -f, --file FILE          Read one pattern per line ('-' reads stdin)\n"
+         "  -i, --ignore-case        Ignore ASCII case\n"
+         "  -S, --smart-case         Ignore case unless any pattern has uppercase ASCII\n"
+         "      --case-sensitive     Match exact case (default)\n"
+         "  -w, --word-regexp        Require word boundaries\n"
+         "  -m, --max-count N        Limit matches per input (matching lines with -c)\n"
+         "\nPaths\n"
+         "      --files              List candidate files without reading their contents\n"
+         "  -g, --glob GLOB          Include files, or exclude with '!GLOB' (last match wins)\n"
+         "  -t / -T TYPE             Include / exclude a file type (see --type-list)\n"
+         "      --exclude GLOB       Skip matching files and directories\n"
+         "      --max-depth N        Descend at most N levels below each root\n"
+         "      --hidden             Visit hidden entries\n"
+         "      --no-ignore          Disable .gitignore and built-in path exclusions\n"
+         "      --gitignore          Enable ignore rules (default)\n"
+         "  -r, --recursive          With no path, search '.' even when stdin is piped\n"
+         "\nOutput\n"
+         "  -n, --line-number        Print 1-based line numbers\n"
+         "      --column             Include the 1-based byte column of the first match\n"
+         "  -H / -I                  Show / hide filenames in text lines and counts\n"
+         "  -A / -B / -C N           Show N lines after / before / around each match\n"
+         "  -o, --only-matching      Print each match with its line number\n"
+         "  -c, --count              Count matching lines (use -co for occurrences)\n"
+         "  -l / -L                  List files with / without matches\n"
+         "  -0, --null               NUL-terminate paths from --files, -l or -L\n"
+         "  -q, --quiet              Stop after the first match and suppress output\n"
+         "      --json, --jsonl      Emit JSON Lines with byte offsets\n"
+         "      --color[=WHEN]       auto (default), always or never\n"
+         "      --stats              Write search statistics to stderr\n"
+         "\nExecution\n"
+         "  -j, --threads N          Use up to N workers (0 = automatic, numeric -t is an alias)\n"
+         "      --algo NAME          auto, bm, kmp, bndm or two\n"
+         "      --no-simd            Use scalar search\n"
+         "  -V, --version            Print version and compiled SIMD support (-v is an alias)\n"
+         "  -h, --help               Show this help\n"
+         "\nDirectories are searched recursively. Without paths, krep reads piped or\n"
+         "redirected input, or searches '.' in a terminal. Use '-' for explicit stdin.\n"
+         "Exit status is 0 for a match (or a listed file with --files), 1 for none, 2 for errors.");
 }
 
 // Helper for case-insensitive comparison using the lookup table
@@ -2073,7 +1399,7 @@ uint64_t regex_search(const search_params_t *params,
 
     const regex_t *regex = params->compiled_regex;
     regmatch_t pmatch[1];
-    int base_eflags = REG_STARTEND | REG_NEWLINE | (params->case_sensitive ? 0 : REG_ICASE); // REG_NEWLINE is already part of base_eflags through compilation flags
+    int base_eflags = REG_STARTEND;
     const char *cur = text_start;
     size_t rem = text_len;
     size_t last_line = SIZE_MAX;
@@ -2814,7 +2140,7 @@ search_func_t select_search_algorithm(const search_params_t *params)
     }
 
     // Pair filtering amortizes verification across a full vector of starts.
-    if (can_use_simd && params->case_sensitive && params->pattern_len >= 2)
+    if (can_use_simd && params->pattern_len >= 2)
     {
 #if KREP_USE_AVX512
         return simd_avx512_search;
@@ -2980,19 +2306,110 @@ const char *get_algorithm_name(search_func_t func)
         return "Unknown";
 }
 
-// Search a string (remains single-threaded)
-int search_string(const search_params_t *params, const char *text)
+// A CLI invocation owns one compiled query across all inputs. Direct library
+// calls use the same preparation path and own only the resources they create.
+typedef struct
+{
+    regex_t regex;
+    bool owns_regex;
+    ac_trie_t *trie;
+} query_storage_t;
+
+static void release_query(query_storage_t *storage)
+{
+    if (storage->owns_regex)
+        regfree(&storage->regex);
+    if (storage->trie)
+        ac_trie_free(storage->trie);
+}
+
+static bool prepare_query(search_params_t *params, query_storage_t *storage)
+{
+    if (!params->num_patterns)
+        return false;
+    if (!params->use_regex)
+    {
+        if (params->ac_trie)
+            return true;
+        for (size_t i = 0; i < params->num_patterns; ++i)
+        {
+            if (params->pattern_lens[i] > MAX_PATTERN_LENGTH ||
+                (params->num_patterns > 1 && !params->pattern_lens[i]))
+            {
+                fprintf(stderr, "krep: invalid literal length (max %d bytes, empty literals require a single pattern)\n", MAX_PATTERN_LENGTH);
+                return false;
+            }
+        }
+        if (params->num_patterns > 1)
+        {
+            storage->trie = ac_trie_build(params);
+            if (!storage->trie)
+            {
+                fputs("krep: cannot build literal matcher\n", stderr);
+                return false;
+            }
+            params->ac_trie = storage->trie;
+        }
+        return true;
+    }
+    if (params->compiled_regex)
+        return true;
+
+    const char *pattern = params->patterns[0];
+    char *combined = NULL;
+    if (params->num_patterns > 1)
+    {
+        size_t size = 0;
+        for (size_t i = 0; i < params->num_patterns; ++i)
+        {
+            size_t len = params->pattern_lens[i];
+            if (len > SIZE_MAX - 3 || size > SIZE_MAX - len - 3)
+                return false;
+            size += len + 3; // Parentheses and either a separator or the terminator.
+        }
+        combined = malloc(size);
+        if (!combined)
+        {
+            perror("krep: allocating regular expression");
+            return false;
+        }
+        char *end = combined;
+        for (size_t i = 0; i < params->num_patterns; ++i)
+        {
+            if (i)
+                *end++ = '|';
+            *end++ = '(';
+            memcpy(end, params->patterns[i], params->pattern_lens[i]);
+            end += params->pattern_lens[i];
+            *end++ = ')';
+        }
+        *end = '\0';
+        pattern = combined;
+    }
+    int flags = REG_EXTENDED | REG_NEWLINE | (params->case_sensitive ? 0 : REG_ICASE);
+    int err = regcomp(&storage->regex, pattern, flags);
+    free(combined);
+    if (err)
+    {
+        char message[256];
+        regerror(err, &storage->regex, message, sizeof(message));
+        fprintf(stderr, "krep: Regex compilation error: %s\n", message);
+        return false;
+    }
+    params->compiled_regex = &storage->regex;
+    storage->owns_regex = true;
+    return true;
+}
+
+// Search a string (single-threaded).
+static int search_buffer(const search_params_t *params, const char *text, size_t text_len)
 {
     // Initialize resources to NULL/0 for safe cleanup
-    size_t text_len = 0;
     uint64_t final_count = 0;
     match_result_t *matches = NULL;
     int result_code = 1; // Default: no match
-    regex_t compiled_regex_local;
-    char *combined_regex_pattern = NULL;
-    bool regex_compiled = false;
-    search_params_t current_params = *params; // Make a mutable copy
-    ac_trie_t *local_ac_trie = NULL;          // Pointer for locally built trie
+    query_storage_t storage = {0};
+    search_params_t current_params = *params;
 
     if ((quiet_mode || files_with_matches_mode || files_without_match_mode) && current_params.max_count > 1)
         current_params.max_count = 1;
@@ -3010,31 +2427,6 @@ int search_string(const search_params_t *params, const char *text)
         return 2;
     }
 
-    text_len = strlen(text);
-
-    // Validate pattern length for literal search
-    if (!current_params.use_regex)
-    {
-        for (size_t i = 0; i < current_params.num_patterns; ++i)
-        {
-            // Allow single empty pattern
-            if (current_params.pattern_lens[i] == 0)
-            {
-                if (current_params.num_patterns > 1)
-                {
-                    fprintf(stderr, "Error: Empty pattern provided for literal search with multiple patterns.\n");
-                    return 2;
-                }
-                // Single empty pattern is OK, Aho-Corasick handles this
-            }
-            else if (current_params.pattern_lens[i] > MAX_PATTERN_LENGTH)
-            {
-                fprintf(stderr, "Error: Pattern '%s' too long (max %d).\n",
-                        current_params.patterns[i], MAX_PATTERN_LENGTH);
-                return 2;
-            }
-        }
-    }
 
     if (current_params.max_count == 0)
     {
@@ -3059,101 +2451,10 @@ int search_string(const search_params_t *params, const char *text)
         }
     }
 
-    // --- Build Aho-Corasick Trie (if needed) ---
-    bool needs_ac_trie = (params->num_patterns > 1 && !params->use_regex);
-    if (needs_ac_trie)
+    if (!prepare_query(&current_params, &storage))
     {
-        local_ac_trie = ac_trie_build(&current_params);
-        if (!local_ac_trie)
-        {
-            fprintf(stderr, "krep: Error building Aho-Corasick trie.\n");
-            result_code = 2;
-            goto cleanup; // Use goto for consistent cleanup
-        }
-        current_params.ac_trie = local_ac_trie; // Assign to the mutable params copy
-    }
-
-    // Compile regex if needed
-    if (current_params.use_regex)
-    {
-        const char *regex_to_compile = NULL;
-
-        // Handle multiple patterns (combine with OR)
-        if (current_params.num_patterns > 1)
-        {
-            // Calculate required buffer size
-            size_t total_len = 0;
-            for (size_t i = 0; i < current_params.num_patterns; ++i)
-            {
-                // Add 6 for wrapping with (\b...\b)
-                total_len += current_params.pattern_lens[i] + (current_params.whole_word ? 6 : 2) + 1; // () or (\b...\b) + |
-            }
-
-            // Allocate and build combined pattern
-            combined_regex_pattern = malloc(total_len + 1);
-            if (!combined_regex_pattern)
-            {
-                fprintf(stderr, "krep: Failed to allocate memory for combined regex.\n");
-                goto cleanup;
-            }
-
-            // Construct the combined pattern string
-            char *ptr = combined_regex_pattern;
-            for (size_t i = 0; i < current_params.num_patterns; ++i)
-            {
-                if (current_params.whole_word)
-                    ptr += sprintf(ptr, "(\\b%s\\b)", current_params.patterns[i]);
-                else
-                    ptr += sprintf(ptr, "(%s)", current_params.patterns[i]);
-                if (i < current_params.num_patterns - 1)
-                {
-                    ptr += sprintf(ptr, "|");
-                }
-            }
-            *ptr = '\0';
-            regex_to_compile = combined_regex_pattern;
-        }
-        else if (current_params.num_patterns == 1)
-        {
-            if (current_params.whole_word)
-            {
-                size_t len = strlen(current_params.patterns[0]);
-                char *tmp = malloc(len + 7); // (\b) + pattern + (\b) + null
-                if (!tmp)
-                {
-                    fprintf(stderr, "krep: Failed to allocate memory for regex pattern.\n");
-                    return 2;
-                }
-                sprintf(tmp, "\\b%s\\b", current_params.patterns[0]);
-                regex_to_compile = tmp;
-                free(combined_regex_pattern); // In case it was set
-                combined_regex_pattern = tmp; // So it gets freed later
-            }
-            else
-            {
-                regex_to_compile = current_params.patterns[0];
-            }
-        }
-        else
-        {
-            // No patterns - shouldn't reach here due to earlier check
-            goto cleanup;
-        }
-
-        // Compile the regex
-        int rflags = REG_EXTENDED | REG_NEWLINE | (current_params.case_sensitive ? 0 : REG_ICASE);
-        int ret = regcomp(&compiled_regex_local, regex_to_compile, rflags);
-
-        if (ret != 0)
-        {
-            char ebuf[256];
-            regerror(ret, &compiled_regex_local, ebuf, sizeof(ebuf));
-            fprintf(stderr, "krep: Regex compilation error: %s\n", ebuf);
-            goto cleanup;
-        }
-
-        regex_compiled = true;
-        current_params.compiled_regex = &compiled_regex_local;
+        result_code = 2;
+        goto cleanup;
     }
 
     // --- Execute Search ---
@@ -3235,19 +2536,14 @@ int search_string(const search_params_t *params, const char *text)
 
 cleanup:
     // --- Cleanup ---
-    if (regex_compiled)
-    {
-        regfree(&compiled_regex_local);
-    }
-    free(combined_regex_pattern);
+    release_query(&storage);
     match_result_free(matches);
-    // Free the Aho-Corasick trie if it was built locally
-    if (local_ac_trie)
-    {
-        ac_trie_free(local_ac_trie);
-    }
-
     return result_code;
+}
+
+int search_string(const search_params_t *params, const char *text)
+{
+    return search_buffer(params, text, text ? strlen(text) : 0);
 }
 
 // Global thread pool
@@ -3276,13 +2572,48 @@ static void KREP_UNUSED cleanup_global_thread_pool()
     }
 }
 
-int search_file(const search_params_t *params, const char *filename, int requested_thread_count)
+static int stdin_literal_exists(const search_params_t *params)
+{
+    char buffer[65536 + MAX_PATTERN_LENGTH];
+    size_t carry = 0, bytes = 0;
+    int status = 1;
+    search_func_t search = select_search_algorithm(params);
+    while (params->max_count)
+    {
+        ssize_t n = read(STDIN_FILENO, buffer + carry, 65536);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            perror("krep: stdin");
+            return 2;
+        }
+        if (n == 0)
+            break;
+        bytes += (size_t)n;
+        size_t available = carry + (size_t)n;
+        if (search(params, buffer, available, NULL))
+        {
+            status = 0;
+            break;
+        }
+        carry = params->pattern_len - 1;
+        if (carry > available)
+            carry = available;
+        memmove(buffer, buffer + available - carry, carry);
+    }
+    record_search_stats(bytes, status == 0, status);
+    return status;
+}
+
+static int search_file_impl(const search_params_t *params, const char *filename,
+                            int requested_thread_count, bool skip_binary)
 {
     search_params_t current_params = *params;
     const bool existence_only = quiet_mode || files_with_matches_mode || files_without_match_mode;
     if (existence_only && current_params.max_count > 1)
         current_params.max_count = 1;
-    ac_trie_t *local_ac_trie = NULL; // Pointer for locally built trie
+    query_storage_t storage = {0};
 
     int result_code = 1;                         // Default: no match found
     int fd = -1;                                 // File descriptor
@@ -3294,44 +2625,19 @@ int search_file(const search_params_t *params, const char *filename, int request
     pthread_t *threads = NULL;                   // Thread handles
     thread_data_t *thread_args = NULL;           // Thread arguments
     void **pool_task_args = NULL;                // Arguments for thread-pool batch submission
-    regex_t compiled_regex_local;                // For local regex compilation
-    char *combined_regex_pattern = NULL;         // For combined regex patterns
     int actual_thread_count = 0;                 // Number of threads to actually use
     uint64_t final_count = 0;                    // Total count of lines or matches
     size_t max_count = current_params.max_count; // Get max_count
     bool use_thread_pool = false;                // True if this file search uses the global thread pool
-    bool run_single_thread_inline = false;       // True if we run one chunk directly in current thread
-
-    // Validate patterns for literal search (not for regex)
-    if (!current_params.use_regex)
-    {
-        for (size_t i = 0; i < current_params.num_patterns; ++i)
-        {
-            // Check for empty pattern - only allowed if there's a single pattern
-            if (current_params.pattern_lens[i] == 0)
-            {
-                if (current_params.num_patterns > 1)
-                {
-                    fprintf(stderr, "krep: %s: Error: Empty pattern provided for literal search with multiple patterns.\n", filename);
-                    return 2;
-                }
-                // Single empty pattern is allowed, continue to next pattern
-                continue;
-            }
-
-            // Check for pattern length limit
-            if (current_params.pattern_lens[i] > MAX_PATTERN_LENGTH)
-            {
-                fprintf(stderr, "krep: %s: Error: Pattern '%s' too long (max %d).\n",
-                        filename, current_params.patterns[i], MAX_PATTERN_LENGTH);
-                return 2;
-            }
-        }
-    }
 
     // Input from stdin
     if (strcmp(filename, "-") == 0)
     {
+        if (existence_only && !current_params.use_regex && !current_params.whole_word &&
+            current_params.num_patterns == 1 && current_params.pattern_len > 0 &&
+            current_params.pattern_len <= MAX_PATTERN_LENGTH)
+            return stdin_literal_exists(&current_params);
+
         // Read from stdin into a dynamically growing buffer
         size_t buffer_size = 4 * 1024 * 1024; // Start with 4MB
         size_t used_size = 0;
@@ -3349,8 +2655,14 @@ int search_file(const search_params_t *params, const char *filename, int request
         {
             used_size += bytes_read;
             // Expand buffer if needed
-            if (used_size + read_chunk_size > buffer_size)
+            if (buffer_size - used_size < read_chunk_size)
             {
+                if (buffer_size > SIZE_MAX / 2)
+                {
+                    free(buffer);
+                    fprintf(stderr, "krep: stdin exceeds addressable memory\n");
+                    return 2;
+                }
                 buffer_size *= 2;
                 char *new_buffer = realloc(buffer, buffer_size);
                 if (!new_buffer)
@@ -3369,42 +2681,9 @@ int search_file(const search_params_t *params, const char *filename, int request
             return 2;
         }
 
-        // Null-terminate the buffer for search_string
-        // Realloc to exact size + 1 for null terminator
-        char *final_buffer = realloc(buffer, used_size + 1);
-        if (!final_buffer)
-        {
-            fprintf(stderr, "krep: Memory reallocation failed for final stdin buffer\n");
-            free(buffer);
-            return 2;
-        }
-        buffer = final_buffer;
         buffer[used_size] = '\0';
-
-        // Need to build AC trie here too if needed for stdin search
-        bool needs_ac_trie_stdin = (current_params.num_patterns > 1 && !current_params.use_regex);
-        if (needs_ac_trie_stdin)
-        {
-            local_ac_trie = ac_trie_build(&current_params);
-            if (!local_ac_trie)
-            {
-                fprintf(stderr, "krep: Error building Aho-Corasick trie for stdin.\n");
-                free(buffer);
-                return 2;
-            }
-            current_params.ac_trie = local_ac_trie;
-        }
-
-        // Search the buffer using search_string logic (single-threaded for stdin)
-        // search_string will now use the pre-built trie if current_params.ac_trie is set
-        result_code = search_string(&current_params, buffer);
-
-        // Cleanup for stdin
+        result_code = search_buffer(&current_params, buffer, used_size);
         free(buffer);
-        if (local_ac_trie)
-        { // Free trie built for stdin
-            ac_trie_free(local_ac_trie);
-        }
         return result_code;
     }
 
@@ -3432,85 +2711,29 @@ int search_file(const search_params_t *params, const char *filename, int request
     if (current_params.max_count == 0)
     {
         close(fd);
+        flockfile(stdout);
         if (current_params.count_lines_mode || current_params.count_matches_mode)
             print_count_result(filename, 0);
         print_file_list_result(filename, 1);
+        funlockfile(stdout);
         record_search_stats(0, 0, 1);
         return 1;
+    }
+
+    if (!prepare_query(&current_params, &storage))
+    {
+        result_code = 2;
+        goto cleanup_file;
     }
 
     // --- Handle Empty File ---
     if (file_size == 0)
     {
-        close(fd);
-        bool empty_match = false;
-        bool needs_ac_trie_empty = (current_params.num_patterns > 1 && !current_params.use_regex);
+        bool empty_match = current_params.use_regex
+            ? regexec(current_params.compiled_regex, "", 0, NULL, 0) == 0
+            : current_params.num_patterns == 1 && !current_params.pattern_lens[0];
 
-        // Temporarily build trie just to check root outputs for empty pattern
-        if (needs_ac_trie_empty)
-        {
-            ac_trie_t *temp_trie = ac_trie_build(&current_params);
-            if (ac_trie_root_has_outputs(temp_trie))
-            {
-                empty_match = true;
-            }
-            if (temp_trie)
-                ac_trie_free(temp_trie);
-        }
-        // Check regex empty match
-        else if (current_params.use_regex)
-        {
-            // Compile regex temporarily to check for empty match
-            regex_t temp_regex;
-            const char *regex_to_compile = NULL;
-            char *temp_combined_pattern = NULL;
-            if (current_params.num_patterns > 1)
-            {
-                size_t total_len = 0;
-                for (size_t i = 0; i < current_params.num_patterns; ++i)
-                    total_len += current_params.pattern_lens[i] + 3;
-                temp_combined_pattern = malloc(total_len + 1); // +1 for null
-                if (temp_combined_pattern)
-                {
-                    char *ptr = temp_combined_pattern;
-                    for (size_t i = 0; i < current_params.num_patterns; ++i)
-                    {
-                        ptr += sprintf(ptr, "(%s)", current_params.patterns[i]);
-                        if (i < current_params.num_patterns - 1)
-                            ptr += sprintf(ptr, "|");
-                    }
-                    *ptr = '\0'; // Null terminate
-                    regex_to_compile = temp_combined_pattern;
-                } // else: proceed with first pattern, might be inaccurate but avoids error
-            }
-            else if (current_params.num_patterns == 1)
-            {
-                regex_to_compile = current_params.patterns[0];
-            }
-            else
-            { // No patterns
-                free(temp_combined_pattern);
-                return 1;
-            }
-
-            int rflags = REG_EXTENDED | REG_NEWLINE | (current_params.case_sensitive ? 0 : REG_ICASE);
-            if (regcomp(&temp_regex, regex_to_compile, rflags) == 0)
-            {
-                regmatch_t m;
-                if (regexec(&temp_regex, "", 1, &m, 0) == 0 && m.rm_so == 0 && m.rm_eo == 0)
-                {
-                    empty_match = true;
-                }
-                regfree(&temp_regex);
-            }
-            free(temp_combined_pattern);
-        }
-        // Check single literal empty pattern
-        else if (current_params.num_patterns == 1 && current_params.pattern_lens[0] == 0)
-        {
-            empty_match = true;
-        }
-
+        flockfile(stdout);
         if (empty_match)
         {
             result_code = 0;
@@ -3533,17 +2756,15 @@ int search_file(const search_params_t *params, const char *filename, int request
                 json_write_escaped(stdout, filename, strlen(filename));
                 fputs(",\"line_number\":1,\"byte_start\":0,\"byte_end\":0,\"text\":\"\",\"matches\":[]}\n", stdout);
             }
-            else if (only_matching)
-            {                               // -o (global flag)
-                printf("%s::\n", filename); // Print filename:: for empty match
-            }
             else
             {                              // default
-                printf("%s:\n", filename); // Print filename: followed by empty line
+                print_text_prefix(filename, 1, 1, false);
+                putchar('\n');
             }
             atomic_store(&global_match_found_flag, true); // Signal match found for -r
+            funlockfile(stdout);
             record_search_stats(file_size, empty_count, result_code);
-            return 0;                                     // Match found
+            goto cleanup_file;
         }
         else
         {
@@ -3552,122 +2773,23 @@ int search_file(const search_params_t *params, const char *filename, int request
                 print_count_result(filename, 0);
             else if (files_with_matches_mode || files_without_match_mode)
                 print_file_list_result(filename, result_code);
+            funlockfile(stdout);
             record_search_stats(file_size, 0, result_code);
-            return 1;                       // No match
+            goto cleanup_file;
         }
     }
 
     // Check if pattern is longer than file (only for single literal search)
-    if (!current_params.use_regex && current_params.num_patterns == 1 && current_params.pattern_lens[0] > file_size)
+    if (!skip_binary && !current_params.use_regex && current_params.num_patterns == 1 && current_params.pattern_lens[0] > file_size)
     {
-        close(fd);
+        flockfile(stdout);
         if (current_params.count_lines_mode || current_params.count_matches_mode)
             print_count_result(filename, 0);
         else if (files_with_matches_mode || files_without_match_mode)
             print_file_list_result(filename, 1);
+        funlockfile(stdout);
         record_search_stats(file_size, 0, 1);
-        return 1; // No match possible
-    }
-
-    // --- Build Aho-Corasick Trie (if needed, once for the file) ---
-    bool needs_ac_trie_file = (current_params.num_patterns > 1 && !current_params.use_regex);
-    if (needs_ac_trie_file)
-    {
-        local_ac_trie = ac_trie_build(&current_params);
-        if (!local_ac_trie)
-        {
-            fprintf(stderr, "krep: Error building Aho-Corasick trie for %s.\n", filename);
-            result_code = 2;
-            goto cleanup_file;
-        }
-        current_params.ac_trie = local_ac_trie; // Assign to the mutable params copy
-    }
-
-    // --- Compile Regex (if needed, once for the file) ---
-    if (current_params.use_regex)
-    {
-        const char *regex_to_compile = NULL;
-        if (current_params.num_patterns > 1)
-        {
-            // Combine multiple regex patterns with '|'
-            size_t total_len = 0;
-            for (size_t i = 0; i < current_params.num_patterns; ++i)
-            {
-                // Add 6 for wrapping with (\b...\b)
-                total_len += current_params.pattern_lens[i] + (current_params.whole_word ? 6 : 2) + 1; // () or (\b...\b) + |
-            }
-            combined_regex_pattern = malloc(total_len + 1); // +1 for null terminator
-            if (!combined_regex_pattern)
-            {
-                fprintf(stderr, "krep: %s: Failed to allocate memory for combined regex.\n", filename);
-                close(fd);
-                return 2;
-            }
-            char *ptr = combined_regex_pattern;
-            for (size_t i = 0; i < current_params.num_patterns; ++i)
-            {
-                if (current_params.whole_word)
-                    ptr += sprintf(ptr, "(\\b%s\\b)", current_params.patterns[i]);
-                else
-                    ptr += sprintf(ptr, "(%s)", current_params.patterns[i]);
-                if (i < current_params.num_patterns - 1)
-                {
-                    ptr += sprintf(ptr, "|");
-                }
-            }
-            *ptr = '\0'; // Null terminate
-            regex_to_compile = combined_regex_pattern;
-        }
-        else if (current_params.num_patterns == 1)
-        {
-            if (current_params.whole_word)
-            {
-                size_t len = strlen(current_params.patterns[0]);
-                char *tmp = malloc(len + 7); // (\b) + pattern + (\b) + null
-                if (!tmp)
-                {
-                    fprintf(stderr, "krep: Failed to allocate memory for regex pattern.\n");
-                    close(fd);
-                    return 2;
-                }
-                sprintf(tmp, "\\b%s\\b", current_params.patterns[0]);
-                regex_to_compile = tmp;
-                free(combined_regex_pattern); // In case it was set
-                combined_regex_pattern = tmp; // So it gets freed later
-            }
-            else
-            {
-                regex_to_compile = current_params.patterns[0]; // Ensure correct pattern is used
-            }
-        }
-        else
-        { // Should not happen due to earlier check
-            close(fd);
-            return 1;
-        }
-
-        int rflags = REG_EXTENDED | REG_NEWLINE | (current_params.case_sensitive ? 0 : REG_ICASE);
-        int ret = regcomp(&compiled_regex_local, regex_to_compile, rflags);
-        if (ret != 0)
-        {
-            char ebuf[256];
-            regerror(ret, &compiled_regex_local, ebuf, sizeof(ebuf));
-            fprintf(stderr, "krep: Regex compilation error for %s: %s\n", filename, ebuf);
-            close(fd);
-            free(combined_regex_pattern);
-            return 2;
-        }
-        // Modify the mutable copy of params
-        search_params_t mutable_params = current_params;
-        mutable_params.compiled_regex = &compiled_regex_local;
-        current_params = mutable_params; // Update current_params to use for threads
-        // Ensure local_ac_trie is NULL if regex is used
-        if (local_ac_trie)
-        {
-            ac_trie_free(local_ac_trie);
-            local_ac_trie = NULL;
-            current_params.ac_trie = NULL;
-        }
+        goto cleanup_file;
     }
 
 #if defined(POSIX_FADV_SEQUENTIAL) && !defined(__APPLE__)
@@ -3685,14 +2807,11 @@ int search_file(const search_params_t *params, const char *filename, int request
         if (!file_data)
         {
             fprintf(stderr, "krep: %s: malloc failed: %s\n", filename, strerror(errno));
-            close(fd);
-            if (current_params.use_regex && current_params.compiled_regex == &compiled_regex_local)
-                regfree(&compiled_regex_local);
-            free(combined_regex_pattern);
             result_code = 2;
             goto cleanup_file;
         }
         
+        data_is_malloced = true;
         ssize_t bytes_read = 0;
         size_t total_read = 0;
         while (total_read < file_size)
@@ -3702,19 +2821,14 @@ int search_file(const search_params_t *params, const char *filename, int request
             {
                 if (errno == EINTR) continue;
                 fprintf(stderr, "krep: %s: read failed: %s\n", filename, strerror(errno));
-                free(file_data);
-                close(fd);
-                if (current_params.use_regex && current_params.compiled_regex == &compiled_regex_local)
-                    regfree(&compiled_regex_local);
-                free(combined_regex_pattern);
                 result_code = 2;
                 goto cleanup_file;
             }
             if (bytes_read == 0) break; // Unexpected EOF
             total_read += bytes_read;
         }
-        file_data[file_size] = '\0'; // Null terminate for safety
-        data_is_malloced = true;
+        file_size = total_read;
+        file_data[file_size] = '\0';
     }
     else
     {
@@ -3747,10 +2861,6 @@ int search_file(const search_params_t *params, const char *filename, int request
         if (file_data == MAP_FAILED)
         {
             fprintf(stderr, "krep: %s: mmap: %s\n", filename, strerror(errno));
-            close(fd);
-            if (current_params.use_regex && current_params.compiled_regex == &compiled_regex_local)
-                regfree(&compiled_regex_local);
-            free(combined_regex_pattern);
             // No need to free global_matches, threads, thread_args here, handled by goto cleanup_file
             result_code = 2;
             goto cleanup_file; // Use goto to ensure proper cleanup
@@ -3758,7 +2868,7 @@ int search_file(const search_params_t *params, const char *filename, int request
 
         // Advise the kernel about expected access pattern
         int madvise_ret = madvise(file_data, file_size,
-                                 existence_only ? MADV_NORMAL : MADV_SEQUENTIAL | MADV_WILLNEED);
+                                 existence_only ? MADV_NORMAL : MADV_SEQUENTIAL);
         if (madvise_ret != 0)
         {
             int madvise_err = errno;
@@ -3783,60 +2893,54 @@ int search_file(const search_params_t *params, const char *filename, int request
     close(fd); // Close file descriptor after mmap
     fd = -1;
 
+    if (skip_binary && memchr(file_data, '\0', file_size < BINARY_CHECK_BUFFER_SIZE ? file_size : BINARY_CHECK_BUFFER_SIZE))
+    {
+        if (stats_enabled)
+            atomic_fetch_add_explicit(&stats_paths_skipped, 1, memory_order_relaxed);
+        goto cleanup_file;
+    }
+
     // --- Determine Thread Count and Chunking ---
-    if (requested_thread_count == 0)
+    actual_thread_count = 1;
+    if (!existence_only && file_size > MIN_CHUNK_SIZE && requested_thread_count != 1)
     {
-        long cores = sysconf(_SC_NPROCESSORS_ONLN);
-        actual_thread_count = (cores > 0) ? (int)cores : 1;
+        long cores = requested_thread_count ? requested_thread_count : sysconf(_SC_NPROCESSORS_ONLN);
+        size_t chunks = 1 + (file_size - 1) / MIN_CHUNK_SIZE;
+        if (cores > 1)
+            actual_thread_count = chunks < (size_t)cores ? (int)chunks : (int)cores;
     }
-    else
-    {
-        actual_thread_count = requested_thread_count;
-    }
-    int max_threads_by_size = (file_size > 0) ? (int)((file_size + MIN_CHUNK_SIZE - 1) / MIN_CHUNK_SIZE) : 1;
-    if (actual_thread_count > max_threads_by_size && max_threads_by_size > 0)
-    {
-        actual_thread_count = max_threads_by_size;
-    }
-    if (actual_thread_count <= 0)
-        actual_thread_count = 1;
-    // Existence checks finish at the first match without starting other workers.
-    if (existence_only)
-        actual_thread_count = 1;
     // Word boundaries and non-overlapping output need complete lines. A literal
     // containing a newline cannot use those boundaries, so keep it in one chunk.
-    if (!current_params.use_regex && (current_params.whole_word || only_matching))
+    if (!current_params.use_regex && (current_params.num_patterns > 1 || current_params.count_lines_mode || current_params.whole_word || only_matching))
     {
         for (size_t i = 0; i < current_params.num_patterns; ++i)
             if (memchr(current_params.patterns[i], '\n', current_params.pattern_lens[i]))
                 actual_thread_count = 1;
     }
 
-    // Determine how many threads to use based on file size and available cores
-    int available_cores = requested_thread_count > 0 ? requested_thread_count : sysconf(_SC_NPROCESSORS_ONLN);
-    if (available_cores <= 0)
-        available_cores = 1;
-
-    // Calculate optimal number of threads: min(cores, max(1, file_size/(4MB)))
-    // This scales threads with file size, but caps at CPU core count.
-    int optimal_threads = 1;
-    if (file_size > 0)
+    // Allocate global results structure if tracking positions
+    if (current_params.track_positions)
     {
-        size_t chunk_threshold = 4 * 1024 * 1024; // 4MB per thread minimum
-        optimal_threads = (int)(file_size / chunk_threshold);
-        if (optimal_threads > available_cores)
-            optimal_threads = available_cores;
-        if (optimal_threads < 1)
-            optimal_threads = 1;
+        uint64_t initial_cap = file_size / 1000 + 16;
+        if (initial_cap > 4096)
+            initial_cap = 4096;
+        global_matches = match_result_init(initial_cap);
+        if (!global_matches)
+        {
+            fprintf(stderr, "krep: Error: Cannot allocate global match results for %s.\n", filename);
+            result_code = 2;
+            goto cleanup_file;
+        }
     }
 
-    // Avoid thread and queue overhead when there is only one chunk.
-    run_single_thread_inline = (actual_thread_count == 1);
-    if (!run_single_thread_inline)
+    search_func_t preselected_algo = select_search_algorithm(&current_params);
+    if (actual_thread_count == 1)
     {
-        init_global_thread_pool(optimal_threads);
-        use_thread_pool = (global_thread_pool != NULL);
+        final_count = preselected_algo(&current_params, file_data, file_size, global_matches);
+        goto emit_file;
     }
+    init_global_thread_pool(actual_thread_count);
+    use_thread_pool = global_thread_pool != NULL;
 
     // --- Initialize Threading Resources ---
     thread_args = calloc((size_t)actual_thread_count, sizeof(thread_data_t));
@@ -3857,25 +2961,12 @@ int search_file(const search_params_t *params, const char *filename, int request
             goto cleanup_file;
         }
     }
-    else if (!run_single_thread_inline)
+    else
     {
         threads = calloc((size_t)actual_thread_count, sizeof(pthread_t));
         if (!threads)
         {
             perror("krep: Cannot allocate pthread handles");
-            result_code = 2;
-            goto cleanup_file;
-        }
-    }
-
-    // Allocate global results structure if tracking positions
-    if (current_params.track_positions)
-    {
-        uint64_t initial_cap = (file_size / 1000 > 1000) ? file_size / 1000 : 1000;
-        global_matches = match_result_init(initial_cap);
-        if (!global_matches)
-        {
-            fprintf(stderr, "krep: Error: Cannot allocate global match results for %s.\n", filename);
             result_code = 2;
             goto cleanup_file;
         }
@@ -3897,7 +2988,8 @@ int search_file(const search_params_t *params, const char *filename, int request
         // For simplicity, we assume initial allocation was sufficient or handle errors later.
     }
 
-    const bool line_aligned_chunks = current_params.count_lines_mode ||
+    const bool line_aligned_chunks = current_params.use_regex || current_params.num_patterns > 1 ||
+                                     current_params.count_lines_mode ||
                                      current_params.whole_word || only_matching;
     size_t current_pos = 0;
     int chunks_launched = 0;
@@ -3915,9 +3007,6 @@ int search_file(const search_params_t *params, const char *filename, int request
             }
         }
     }
-
-    // Preselect search algorithm once to avoid redundant decisions inside each worker
-    search_func_t preselected_algo = select_search_algorithm(&current_params);
 
     for (int i = 0; i < planned_thread_count; ++i)
     {
@@ -3980,11 +3069,7 @@ int search_file(const search_params_t *params, const char *filename, int request
         slot->count_result = 0;
         slot->error_flag = false;
 
-        if (run_single_thread_inline)
-        {
-            search_chunk_thread(slot);
-        }
-        else if (use_thread_pool)
+        if (use_thread_pool)
         {
             pool_task_args[chunks_launched] = slot;
         }
@@ -4028,7 +3113,7 @@ int search_file(const search_params_t *params, const char *filename, int request
     {
         // Skip the pthread_join logic if using thread pool (tasks are already complete)
         // Only try to join if not using thread pool and thread was actually created
-        if (!use_thread_pool && !run_single_thread_inline && threads && threads[i] != 0)
+        if (!use_thread_pool && threads && threads[i] != 0)
         {
             int rc = pthread_join(threads[i], NULL);
             if (rc)
@@ -4101,7 +3186,7 @@ int search_file(const search_params_t *params, const char *filename, int request
         }
     }
 
-    // --- Final Processing and Output ---
+emit_file:
     if (result_code != 2)
     {
         // Determine final result code based on aggregated count/matches
@@ -4109,6 +3194,11 @@ int search_file(const search_params_t *params, const char *filename, int request
         if (result_code == 0)
             atomic_store(&global_match_found_flag, true); // Signal match found for -r
 
+        if (global_matches && current_params.num_patterns > 1 && global_matches->count > 1)
+            qsort(global_matches->positions, global_matches->count, sizeof(match_position_t), compare_match_positions);
+
+        // Each file owns the output stream until its last record is written.
+        flockfile(stdout);
         if (files_with_matches_mode || files_without_match_mode)
         {
             print_file_list_result(filename, result_code);
@@ -4119,11 +3209,6 @@ int search_file(const search_params_t *params, const char *filename, int request
         }
         else if (result_code == 0 && global_matches)
         {
-            if (global_matches->count > 1)
-            {
-                qsort(global_matches->positions, global_matches->count, sizeof(match_position_t), compare_match_positions);
-            }
-
             // Print matching lines/parts, respecting max_count via print_matching_items
             print_matching_items(filename, file_data, file_size, global_matches, &current_params); // Pass params
         }
@@ -4146,33 +3231,31 @@ int search_file(const search_params_t *params, const char *filename, int request
             }
         }
 
+        funlockfile(stdout);
         record_search_stats(file_size, final_count, result_code);
     }
 
 cleanup_file:
     // --- Cleanup Resources ---
-    if (file_data != MAP_FAILED) {
+    if (file_data && file_data != MAP_FAILED) {
         if (data_is_malloced)
             free(file_data);
         else
             munmap(file_data, file_size);
     }
-    if (current_params.use_regex && current_params.compiled_regex == &compiled_regex_local)
-        regfree(&compiled_regex_local);
-    free(combined_regex_pattern);
+    release_query(&storage);
     match_result_free(global_matches);
     free(threads);
     free(thread_args);
     free(pool_task_args);
     if (fd != -1)
         close(fd);
-    // Free the Aho-Corasick trie if it was built for this file
-    if (local_ac_trie)
-    {
-        ac_trie_free(local_ac_trie);
-    }
-
     return result_code;
+}
+
+int search_file(const search_params_t *params, const char *filename, int requested_thread_count)
+{
+    return search_file_impl(params, filename, requested_thread_count, false);
 }
 
 // --- Recursive Directory Search ---
@@ -4185,6 +3268,8 @@ static bool should_skip_directory(const char *dirname)
     {
         return true;
     }
+    if (!use_gitignore)
+        return false;
     // Check against the predefined list of directories to skip
     for (size_t i = 0; i < num_skip_directories; ++i)
     {
@@ -4228,26 +3313,55 @@ static bool should_skip_extension(const char *filename)
     return false;
 }
 
-// Check if a file appears to be binary
-static bool is_binary_file(const char *filepath)
+typedef struct
 {
-    // Open file and check for binary content
-    FILE *f = fopen(filepath, "rb");
-    if (!f)
+    const char *name;
+    const char *globs[10];
+    bool include, exclude;
+} file_type_t;
+
+static file_type_t file_types[] = {
+    {.name = "c", .globs = {"*.c", "*.h"}},
+    {.name = "cpp", .globs = {"*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.h"}},
+    {.name = "css", .globs = {"*.css", "*.scss", "*.sass"}},
+    {.name = "go", .globs = {"*.go"}},
+    {.name = "html", .globs = {"*.html", "*.htm"}},
+    {.name = "java", .globs = {"*.java"}},
+    {.name = "js", .globs = {"*.js", "*.mjs", "*.cjs", "*.jsx"}},
+    {.name = "json", .globs = {"*.json", "*.jsonl"}},
+    {.name = "md", .globs = {"*.md", "*.markdown"}},
+    {.name = "py", .globs = {"*.py", "*.pyi"}},
+    {.name = "ruby", .globs = {"*.rb", "*.rake", "Gemfile", "Rakefile"}},
+    {.name = "rust", .globs = {"*.rs"}},
+    {.name = "sh", .globs = {"*.sh", "*.bash", "*.zsh"}},
+    {.name = "toml", .globs = {"*.toml"}},
+    {.name = "ts", .globs = {"*.ts", "*.tsx", "*.mts", "*.cts"}},
+    {.name = "yaml", .globs = {"*.yml", "*.yaml"}},
+};
+static bool include_types, exclude_types;
+
+static bool type_allows_file(const char *name)
+{
+    if (!include_types && !exclude_types)
+        return true;
+    bool allowed = !include_types;
+    for (size_t i = 0; i < sizeof(file_types) / sizeof(file_types[0]); ++i)
     {
-        return false; // Treat fopen error as non-binary (might be permission issue)
+        const file_type_t *type = &file_types[i];
+        if (!type->include && !type->exclude)
+            continue;
+        for (size_t j = 0; type->globs[j]; ++j)
+        {
+            if (fnmatch(type->globs[j], name, 0) == 0)
+            {
+                if (type->exclude)
+                    return false;
+                allowed = true;
+                break;
+            }
+        }
     }
-
-    char buffer[BINARY_CHECK_BUFFER_SIZE];
-    // Read a chunk from the beginning of the file
-    size_t bytes_read = fread(buffer, 1, sizeof(buffer), f);
-    fclose(f);
-
-    if (bytes_read == 0)
-        return false; // Empty file is not binary
-
-    // Check if a null byte exists within the read buffer
-    return memchr(buffer, '\0', bytes_read) != NULL;
+    return allowed;
 }
 
 static bool glob_matches_path(const char *pattern, const char *path, const char *name)
@@ -4279,11 +3393,18 @@ static bool path_is_excluded_by_cli(const char *path, const char *name)
     return glob_list_matches(exclude_globs, exclude_glob_count, path, name);
 }
 
-static bool file_is_included_by_cli(const char *path, const char *name)
+static bool glob_allows_entry(const char *path, const char *relative, const char *name, bool directory)
 {
-    if (include_glob_count == 0)
-        return true;
-    return glob_list_matches(include_globs, include_glob_count, path, name);
+    bool included = directory || !has_positive_glob;
+    for (size_t i = 0; i < include_glob_count; ++i)
+    {
+        const char *pattern = include_globs[i];
+        bool negative = pattern[0] == '!';
+        pattern += negative;
+        if (glob_matches_path(pattern, path, name) || fnmatch(pattern, relative, 0) == 0)
+            included = !negative;
+    }
+    return included;
 }
 
 static void note_skipped_path(void)
@@ -4300,6 +3421,7 @@ typedef struct
     char *pattern;
     bool negated;
     bool dir_only;
+    bool relative;
 } gitignore_pattern_t;
 
 // Structure to hold all patterns from a .gitignore file, with parent chain
@@ -4308,6 +3430,7 @@ typedef struct gitignore
     gitignore_pattern_t *entries;
     size_t count;
     size_t capacity;
+    size_t prefix_len;
     struct gitignore *parent; // Parent directory's gitignore context
 } gitignore_t;
 
@@ -4380,6 +3503,7 @@ static void gitignore_add_pattern(gitignore_t *gi, const char *line)
         gi->capacity = new_capacity;
     }
 
+    bool relative = memchr(line, '/', len) != NULL;
     // Remove leading slash (anchored to directory root)
     if (len > 0 && line[0] == '/')
     {
@@ -4388,6 +3512,9 @@ static void gitignore_add_pattern(gitignore_t *gi, const char *line)
     }
 
     gi->entries[gi->count].pattern = strndup(line, len);
+    if (!gi->entries[gi->count].pattern)
+        return;
+    gi->entries[gi->count].relative = relative;
     gi->entries[gi->count].negated = negated;
     gi->entries[gi->count].dir_only = dir_only;
     gi->count++;
@@ -4412,6 +3539,7 @@ static gitignore_t *gitignore_load(const char *dir, gitignore_t *parent)
         return NULL;
     }
 
+    gi->prefix_len = strlen(dir) + (dir[strlen(dir) - 1] != '/');
     char line[4096];
     while (fgets(line, sizeof(line), f))
     {
@@ -4426,13 +3554,13 @@ static gitignore_t *gitignore_load(const char *dir, gitignore_t *parent)
 }
 
 // Check if a name matches gitignore patterns (walks parent chain)
-static bool gitignore_is_ignored(const gitignore_t *gi, const char *name, bool is_dir)
+static bool gitignore_is_ignored(const gitignore_t *gi, const char *path, const char *name, bool is_dir)
 {
     if (!gi)
         return false;
 
     // Check parent patterns first (less specific)
-    bool ignored = gitignore_is_ignored(gi->parent, name, is_dir);
+    bool ignored = gitignore_is_ignored(gi->parent, path, name, is_dir);
 
     // Then check current level patterns (can override parent)
     for (size_t i = 0; i < gi->count; i++)
@@ -4440,8 +3568,8 @@ static bool gitignore_is_ignored(const gitignore_t *gi, const char *name, bool i
         if (gi->entries[i].dir_only && !is_dir)
             continue;
 
-        // Match against basename using fnmatch (no FNM_PATHNAME for simple patterns)
-        if (fnmatch(gi->entries[i].pattern, name, 0) == 0)
+        const char *subject = gi->entries[i].relative ? path + gi->prefix_len : name;
+        if (fnmatch(gi->entries[i].pattern, subject, FNM_PATHNAME) == 0)
         {
             ignored = !gi->entries[i].negated;
         }
@@ -4463,25 +3591,88 @@ static void gitignore_free(gitignore_t *gi)
     free(gi);
 }
 
+// Bound queued paths and the number of simultaneously open files. One worker
+// searches an entire file, so it never submits work back into its own pool.
+enum { FILE_BATCH_SIZE = 64 };
+typedef struct
+{
+    const search_params_t *params;
+    char *path;
+    int result;
+} file_job_t;
+
+typedef struct
+{
+    file_job_t jobs[FILE_BATCH_SIZE];
+    int count;
+    int threads;
+    thread_pool_t *pool;
+} file_batch_t;
+
+static void *search_file_job(void *arg)
+{
+    file_job_t *job = arg;
+    job->result = search_file_impl(job->params, job->path, 1, !has_positive_glob);
+    return NULL;
+}
+
+static int flush_file_batch(file_batch_t *batch)
+{
+    if (!batch->count)
+        return 0;
+    if (!batch->pool && batch->count >= 4)
+    {
+        int workers = batch->count < batch->threads ? batch->count : batch->threads;
+        batch->pool = thread_pool_init(workers);
+    }
+
+    void *args[FILE_BATCH_SIZE];
+    for (int i = 0; i < batch->count; ++i)
+        args[i] = &batch->jobs[i];
+    if (batch->pool && thread_pool_submit_batch(batch->pool, search_file_job, args, batch->count))
+        thread_pool_wait_all(batch->pool);
+    else
+        for (int i = 0; i < batch->count; ++i)
+            batch->jobs[i].result = search_file_impl(batch->jobs[i].params, batch->jobs[i].path,
+                                                      batch->threads, !has_positive_glob);
+
+    int errors = 0;
+    for (int i = 0; i < batch->count; ++i)
+    {
+        errors += batch->jobs[i].result == 2;
+        free(batch->jobs[i].path);
+    }
+    batch->count = 0;
+    return errors;
+}
+
+static int visit_search_file(const char *path, const search_params_t *params, file_batch_t *batch)
+{
+    if (batch->threads == 1 || quiet_mode)
+        return search_file_impl(params, path, batch->threads, !has_positive_glob) == 2;
+
+    char *copy = strdup(path);
+    if (!copy)
+    {
+        perror("krep: queuing path");
+        return 1;
+    }
+    batch->jobs[batch->count++] = (file_job_t){.params = params, .path = copy};
+    return batch->count == FILE_BATCH_SIZE ? flush_file_batch(batch) : 0;
+}
+
 // Internal recursive directory search with gitignore support
 static int search_directory_recursive_impl(const char *base_dir, const search_params_t *params,
-                                           int thread_count, gitignore_t *parent_gi)
+                                           file_batch_t *batch, gitignore_t *parent_gi,
+                                           size_t depth, size_t root_prefix)
 {
-    // Try opening the directory
+    if (depth >= max_depth)
+        return 0;
     DIR *dir = opendir(base_dir);
     if (!dir)
     {
-        // Better error handling: print more informative message for common errors
-        if (errno == EACCES)
-        {
-            fprintf(stderr, "krep: %s: Permission denied\n", base_dir);
-        }
-        else if (errno != ENOENT)
-        { // Still silent for not found
-            fprintf(stderr, "krep: %s: %s\n", base_dir, strerror(errno));
-        }
-        // Return 0 errors for permission/not found, 1 otherwise
-        return (errno == EACCES || errno == ENOENT) ? 0 : 1;
+        fprintf(stderr, "krep: %s: %s\n", base_dir, strerror(errno));
+        return 1;
     }
 
     // Load .gitignore for this directory if feature is enabled
@@ -4527,24 +3718,34 @@ static int search_directory_recursive_impl(const char *base_dir, const search_pa
             continue;
         }
 
-        struct stat entry_stat; // Structure to hold file status info
-        // Use lstat to get info about the entry itself (doesn't follow symlinks)
-        if (lstat(path_buffer, &entry_stat) == -1)
+        bool is_dir, is_file;
+#ifdef DT_UNKNOWN
+        if (entry->d_type != DT_UNKNOWN)
         {
-            // Ignore "No such file or directory" errors (e.g., broken symlink), report others
-            if (errno != ENOENT)
-            {
-                fprintf(stderr, "krep: %s: %s\n", path_buffer, strerror(errno));
-                total_errors++;
-            }
-            continue;
+            is_dir = entry->d_type == DT_DIR;
+            is_file = entry->d_type == DT_REG;
         }
-
-        // If the entry is a directory:
-        if (S_ISDIR(entry_stat.st_mode))
+        else
+#endif
+        {
+            struct stat st;
+            if (lstat(path_buffer, &st) < 0)
+            {
+                if (errno != ENOENT)
+                {
+                    fprintf(stderr, "krep: %s: %s\n", path_buffer, strerror(errno));
+                    ++total_errors;
+                }
+                continue;
+            }
+            is_dir = S_ISDIR(st.st_mode);
+            is_file = S_ISREG(st.st_mode);
+        }
+        if (is_dir)
         {
             // Check if this directory should be skipped
-            if (should_skip_directory(entry->d_name))
+            if (should_skip_directory(entry->d_name) ||
+                !glob_allows_entry(path_buffer, path_buffer + root_prefix, entry->d_name, true))
             {
                 note_skipped_path();
                 continue; // Skip this directory
@@ -4555,16 +3756,16 @@ static int search_directory_recursive_impl(const char *base_dir, const search_pa
                 continue; // Skip this directory
             }
             // Check gitignore patterns
-            if (effective_gi && gitignore_is_ignored(effective_gi, entry->d_name, true))
+            if (effective_gi && gitignore_is_ignored(effective_gi, path_buffer, entry->d_name, true))
             {
                 note_skipped_path();
                 continue; // Skip this directory per .gitignore
             }
             // Otherwise, recurse into the subdirectory
-            total_errors += search_directory_recursive_impl(path_buffer, params, thread_count, effective_gi);
+            total_errors += search_directory_recursive_impl(path_buffer, params, batch, effective_gi, depth + 1, root_prefix);
         }
         // If the entry is a regular file:
-        else if (S_ISREG(entry_stat.st_mode))
+        else if (is_file)
         {
             if (!include_hidden && entry->d_name[0] == '.')
             {
@@ -4576,40 +3777,32 @@ static int search_directory_recursive_impl(const char *base_dir, const search_pa
                 note_skipped_path();
                 continue;
             }
-            if (!file_is_included_by_cli(path_buffer, entry->d_name))
+            if (!type_allows_file(entry->d_name) ||
+                !glob_allows_entry(path_buffer, path_buffer + root_prefix, entry->d_name, false))
             {
                 note_skipped_path();
                 continue;
             }
             // Check if the file should be skipped based on extension
-            if (include_glob_count == 0 && should_skip_extension(entry->d_name))
+            if (use_gitignore && !has_positive_glob && should_skip_extension(entry->d_name))
             {
                 note_skipped_path();
                 continue; // Skip this file
             }
             // Check gitignore patterns
-            if (effective_gi && gitignore_is_ignored(effective_gi, entry->d_name, false))
+            if (effective_gi && gitignore_is_ignored(effective_gi, path_buffer, entry->d_name, false))
             {
                 note_skipped_path();
                 continue; // Skip this file per .gitignore
             }
 
-            // Don't check binary files too aggressively as it might miss valid text files
-            // Only check files larger than a certain threshold
-            if (include_glob_count == 0 && entry_stat.st_size > 1024 * 1024 && is_binary_file(path_buffer))
+            if (list_files)
             {
-                note_skipped_path();
-                continue; // Skip this file - it's binary and large
+                print_path(path_buffer);
+                atomic_store(&global_match_found_flag, true);
+                continue;
             }
-
-            // Otherwise, search the file using search_file (which handles parallelism)
-            int file_result = search_file(params, path_buffer, thread_count);
-            // If search_file returns 2, it indicates an error
-            if (file_result == 2)
-            {
-                total_errors++;
-            }
-            // Note: global_match_found_flag is set within search_file if matches are found
+            total_errors += visit_search_file(path_buffer, params, batch);
         }
         // Ignore other file types (symlinks are not followed by lstat, sockets, pipes, etc.)
     }
@@ -4621,16 +3814,66 @@ static int search_directory_recursive_impl(const char *base_dir, const search_pa
 }
 
 // Recursive directory search function (public API)
-// Note: Directory traversal itself remains serial. Parallelism happens within search_file.
 int search_directory_recursive(const char *base_dir, const search_params_t *params, int thread_count)
 {
-    return search_directory_recursive_impl(base_dir, params, thread_count, NULL);
+    size_t len = strlen(base_dir);
+    if (!len)
+        return 1;
+    size_t prefix = len + (base_dir[len - 1] != '/');
+    long cores = thread_count > 0 ? thread_count : sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores < 1)
+        cores = 1;
+    if (thread_count == 0 && cores > 8)
+        cores = 8;
+    file_batch_t batch = {.threads = (int)cores};
+    int errors = search_directory_recursive_impl(base_dir, params, &batch, NULL, 0, prefix);
+    errors += flush_file_batch(&batch);
+    if (batch.pool)
+        thread_pool_destroy(batch.pool);
+    return errors;
 }
 
 // --- Main Entry Point ---
 
 // Exclude main if TESTING is defined (for linking with test harness)
 #if !defined(TESTING)
+static int search_target(const char *path, const search_params_t *params, int threads)
+{
+    if (strcmp(path, "-") == 0 && !list_files)
+        return search_file(params, path, threads);
+
+    struct stat st;
+    if (stat(path, &st) != 0)
+    {
+        fprintf(stderr, "krep: %s: %s\n", path, strerror(errno));
+        return 2;
+    }
+    if (S_ISDIR(st.st_mode))
+    {
+        atomic_store(&global_match_found_flag, false);
+        if (search_directory_recursive(path, params, threads))
+            return quiet_mode && atomic_load(&global_match_found_flag) ? 0 : 2;
+        return atomic_load(&global_match_found_flag) ? 0 : 1;
+    }
+    if (!S_ISREG(st.st_mode))
+    {
+        fprintf(stderr, "krep: %s: expected a regular file or directory\n", path);
+        return 2;
+    }
+    if (list_files)
+    {
+        print_path(path);
+        return 0;
+    }
+    return search_file(params, path, threads);
+}
+
+enum {
+    OPT_GITIGNORE = 256, OPT_ALGO, OPT_COLOR, OPT_JSON, OPT_STATS,
+    OPT_EXCLUDE, OPT_HIDDEN, OPT_NO_SIMD, OPT_CASE_SENSITIVE, OPT_FILES,
+    OPT_NO_IGNORE, OPT_COLUMN, OPT_MAX_DEPTH, OPT_TYPE, OPT_TYPE_LIST
+};
+
 int main(int argc, char *argv[])
 {
     // --- Argument Parsing State ---
@@ -4647,7 +3890,7 @@ int main(int argc, char *argv[])
     // Add an array to track which patterns were dynamically allocated and need to be freed
     bool pattern_needs_free[MAX_PATTERN_LENGTH] = {false};
 
-    char *target_arg = NULL;                 // The file, directory, or string to search
+    bool smart_case = false;
     bool count_only_flag = false;            // Flag for -c
     bool string_mode = false;                // Flag for -s (search string instead of file)
     bool recursive_mode = false;             // Flag for -r (recursive directory search)
@@ -4656,8 +3899,8 @@ int main(int argc, char *argv[])
 
     // --- getopt_long Setup ---
     struct option long_options[] = {
-        {"color", optional_argument, 0, 258},     // --color[=WHEN]
-        {"no-simd", no_argument, 0, 'S'},         // --no-simd
+        {"color", optional_argument, 0, OPT_COLOR},     // --color[=WHEN]
+        {"no-simd", no_argument, 0, OPT_NO_SIMD},         // --no-simd
         {"help", no_argument, 0, 'h'},            // --help
         {"version", no_argument, 0, 'v'},         // --version
         {"fixed-strings", no_argument, 0, 'F'},   // --fixed-strings, same as default
@@ -4670,28 +3913,72 @@ int main(int argc, char *argv[])
         {"quiet", no_argument, 0, 'q'},
         {"files-with-matches", no_argument, 0, 'l'},
         {"files-without-match", no_argument, 0, 'L'},
-        {"gitignore", no_argument, 0, 256},       // --gitignore
-        {"algo", required_argument, 0, 257},      // --algo=ALGO
-        {"json", no_argument, 0, 259},
-        {"jsonl", no_argument, 0, 259},
-        {"stats", no_argument, 0, 260},
-        {"glob", required_argument, 0, 261},
-        {"exclude", required_argument, 0, 262},
-        {"hidden", no_argument, 0, 263},
+        {"gitignore", no_argument, 0, OPT_GITIGNORE},       // --gitignore
+        {"algo", required_argument, 0, OPT_ALGO},      // --algo=ALGO
+        {"json", no_argument, 0, OPT_JSON},
+        {"jsonl", no_argument, 0, OPT_JSON},
+        {"stats", no_argument, 0, OPT_STATS},
+        {"glob", required_argument, 0, 'g'},
+        {"smart-case", no_argument, 0, 'S'},
+        {"case-sensitive", no_argument, 0, OPT_CASE_SENSITIVE},
+        {"ignore-case", no_argument, 0, 'i'},
+        {"threads", required_argument, 0, 'j'},
+        {"type", required_argument, 0, OPT_TYPE},
+        {"type-not", required_argument, 0, 'T'},
+        {"type-list", no_argument, 0, OPT_TYPE_LIST},
+        {"files", no_argument, 0, OPT_FILES},
+        {"no-ignore", no_argument, 0, OPT_NO_IGNORE},
+        {"column", no_argument, 0, OPT_COLUMN},
+        {"max-depth", required_argument, 0, OPT_MAX_DEPTH},
+        {"null", no_argument, 0, '0'},
+        {"no-filename", no_argument, 0, 'I'},
+        {"with-filename", no_argument, 0, 'H'},
+        {"count", no_argument, 0, 'c'},
+        {"only-matching", no_argument, 0, 'o'},
+        {"word-regexp", no_argument, 0, 'w'},
+        {"file", required_argument, 0, 'f'},
+        {"recursive", no_argument, 0, 'r'},
+        {"exclude", required_argument, 0, OPT_EXCLUDE},
+        {"hidden", no_argument, 0, OPT_HIDDEN},
         {0, 0, 0, 0}                              // Terminator
     };
     int option_index = 0;
     int opt;
+    int exit_code = 2;
 
     // Initialize max_count to SIZE_MAX (no limit)
     params.max_count = SIZE_MAX;
 
     // --- Parse Command Line Options ---
-    while ((opt = getopt_long(argc, argv, "+e:f:icm:oEFrt:s:vhwnqA:B:C:lL", long_options, &option_index)) != -1)
+    // Collect operands in the consumed prefix of argv. This works with both
+    // GNU and BSD getopt, including interleaved options and the -- sentinel.
+    int operands = 0;
+    for (;;)
     {
+        int before = optind;
+        opt = getopt_long(argc, argv, "+e:f:icm:oEFrt:T:j:g:s:vVhwnqA:B:C:lLS0IH", long_options, &option_index);
+        if (opt == -1)
+        {
+            bool end_options = optind > before && strcmp(argv[optind - 1], "--") == 0;
+            if (end_options)
+                while (optind < argc)
+                    argv[++operands] = argv[optind++];
+            if (optind == argc)
+                break;
+            argv[++operands] = argv[optind++];
+            continue;
+        }
         switch (opt)
         {
+        case 'S':
+            smart_case = true;
+            break;
+        case OPT_CASE_SENSITIVE:
+            smart_case = false;
+            params.case_sensitive = true;
+            break;
         case 'i': // Case-insensitive
+            smart_case = false;
             params.case_sensitive = false;
             break;
         case 'c': // Count lines
@@ -4712,6 +3999,23 @@ int main(int argc, char *argv[])
         case 'L': // Files without matches
             files_without_match_mode = true;
             break;
+        case OPT_FILES:
+            list_files = true;
+            break;
+        case OPT_NO_IGNORE:
+            use_gitignore = false;
+            break;
+        case OPT_COLUMN:
+            show_column = show_line_numbers = true;
+            break;
+        case '0':
+            null_paths = true;
+            break;
+        case 'H':
+        case 'I':
+            show_filename = opt == 'H';
+            break;
+        case OPT_MAX_DEPTH: // --max-depth
         case 'A': // After context
         case 'B': // Before context
         case 'C': // Symmetric context
@@ -4721,10 +4025,12 @@ int main(int argc, char *argv[])
             long val = strtol(optarg, &endptr, 10);
             if (errno != 0 || optarg == endptr || *endptr != '\0' || val < 0)
             {
-                fprintf(stderr, "krep: Error: Invalid context value '%s'\n", optarg);
-                return 2;
+                fprintf(stderr, "krep: Error: Invalid depth or context value '%s'\n", optarg);
+                goto done;
             }
-            if (opt == 'A')
+            if (opt == OPT_MAX_DEPTH)
+                max_depth = (size_t)val;
+            else if (opt == 'A')
                 context_after = (size_t)val;
             else if (opt == 'B')
                 context_before = (size_t)val;
@@ -4742,7 +4048,8 @@ int main(int argc, char *argv[])
             long val = strtol(optarg, &endptr, 10);
             if (errno != 0 || optarg == endptr || *endptr != '\0' || val < 0)
             {
-                fprintf(stderr, "krep: Warning: Invalid number for max-count '%s'\n", optarg);
+                fprintf(stderr, "krep: Invalid number for max-count '%s'\n", optarg);
+                goto done;
             }
             else
             {
@@ -4760,15 +4067,49 @@ int main(int argc, char *argv[])
         case 'r': // Recursive search
             recursive_mode = true;
             break;
-        case 't': // Set thread count
+        case OPT_TYPE_LIST:
+            for (size_t i = 0; i < sizeof(file_types) / sizeof(file_types[0]); ++i)
+            {
+                printf("%s:", file_types[i].name);
+                for (size_t j = 0; file_types[i].globs[j]; ++j)
+                    printf(" %s", file_types[i].globs[j]);
+                putchar('\n');
+            }
+            exit_code = 0;
+            goto done;
+        case 't':
+            // Numeric -t is the v3 thread-count spelling.
+            if (optarg[0] >= '0' && optarg[0] <= '9')
+                goto parse_threads;
+            /* fall through */
+        case OPT_TYPE:
+        case 'T':
+        {
+            size_t i;
+            for (i = 0; i < sizeof(file_types) / sizeof(file_types[0]); ++i)
+                if (strcmp(file_types[i].name, optarg) == 0)
+                    break;
+            if (i == sizeof(file_types) / sizeof(file_types[0]))
+            {
+                fprintf(stderr, "krep: unknown file type '%s' (see --type-list)\n", optarg);
+                goto done;
+            }
+            if (opt == 'T')
+                file_types[i].exclude = exclude_types = true;
+            else
+                file_types[i].include = include_types = true;
+            break;
+        }
+        case 'j':
+        parse_threads:
         {
             char *endptr = NULL;
             errno = 0;
             long val = strtol(optarg, &endptr, 10);
-            if (errno != 0 || optarg == endptr || *endptr != '\0' || val <= 0 || val > INT_MAX)
+            if (errno != 0 || optarg == endptr || *endptr != '\0' || val < 0 || val > INT_MAX)
             {
-                fprintf(stderr, "krep: Warning: Invalid thread count '%s', using default.\n", optarg);
-                thread_count = DEFAULT_THREAD_COUNT;
+                fprintf(stderr, "krep: Invalid thread count '%s'.\n", optarg);
+                goto done;
             }
             else
             {
@@ -4790,12 +4131,7 @@ int main(int argc, char *argv[])
             else
             {
                 fprintf(stderr, "krep: Error: Too many patterns specified.\n");
-                for (size_t i = 0; i < num_patterns_found; ++i)
-                {
-                    if (pattern_needs_free[i])
-                        free(pattern_args[i]);
-                }
-                return 2;
+                goto done;
             }
             // STRING_TO_SEARCH (target_arg) will be the next non-option argument.
             break;
@@ -4814,48 +4150,56 @@ int main(int argc, char *argv[])
                 if (!pattern_file)
                 {
                     fprintf(stderr, "krep: Error: Cannot open pattern file: %s\n", optarg);
-                    return 2;
+                    goto done;
                 }
             }
 
-            char line[MAX_PATTERN_LENGTH];
-            while (fgets(line, sizeof(line), pattern_file) && num_patterns_found < MAX_PATTERN_LENGTH)
+            char *line = NULL;
+            size_t capacity = 0;
+            ssize_t len;
+            bool valid = true;
+            while ((len = getline(&line, &capacity, pattern_file)) >= 0)
             {
-                // Remove trailing newline if present
-                size_t len = strlen(line);
-                if (len > 0 && line[len - 1] == '\n')
-                    line[len - 1] = '\0';
-
-                // Skip empty lines
-                if (strlen(line) == 0)
+                if (len && line[len - 1] == '\n')
+                    --len;
+                if (len && line[len - 1] == '\r')
+                    --len;
+                if (!len)
                     continue;
-
-                // Allocate storage for the pattern
-                pattern_args[num_patterns_found] = strdup(line);
-                if (!pattern_args[num_patterns_found])
+                if (num_patterns_found == MAX_PATTERN_LENGTH || memchr(line, '\0', (size_t)len))
                 {
-                    perror("krep: Error: Memory allocation failed for pattern");
-                    if (!is_stdin_pattern)
-                        fclose(pattern_file);
-                    return 2;
+                    fprintf(stderr, "krep: invalid pattern list in %s (max %d patterns, no NUL bytes)\n",
+                            optarg, MAX_PATTERN_LENGTH);
+                    valid = false;
+                    break;
                 }
-                pattern_lens[num_patterns_found] = strlen(pattern_args[num_patterns_found]);
-                // Mark this pattern as needing to be freed
-                pattern_needs_free[num_patterns_found] = true;
-                num_patterns_found++;
+                line[len] = '\0';
+                pattern_args[num_patterns_found] = line;
+                pattern_lens[num_patterns_found] = (size_t)len;
+                pattern_needs_free[num_patterns_found++] = true;
+                line = NULL;
+                capacity = 0;
             }
+            if (valid && !feof(pattern_file))
+            {
+                perror("krep: reading patterns");
+                valid = false;
+            }
+            free(line);
             if (!is_stdin_pattern)
                 fclose(pattern_file);
-
+            if (!valid)
+                goto done;
             if (num_patterns_found == 0)
             {
                 fprintf(stderr, "krep: Error: No patterns found in %s\n",
                         is_stdin_pattern ? "stdin" : optarg);
-                return 2;
+                goto done;
             }
             break;
         }
 
+        case 'V':
         case 'v': // Version
             printf("krep v%s\n", VERSION);
 #if KREP_USE_AVX512
@@ -4870,10 +4214,12 @@ int main(int argc, char *argv[])
             printf("SIMD: Compiled without specific SIMD support.\n");
 #endif
             printf("Max SIMD Pattern Length: %zu bytes\n", SIMD_MAX_PATTERN_LEN);
-            return 0;
+            exit_code = 0;
+            goto done;
         case 'h': // Help
             print_usage(argv[0]);
-            return 0;
+            exit_code = 0;
+            goto done;
         case 'e': // Specify pattern via option
             if (num_patterns_found < MAX_PATTERN_LENGTH)
             {
@@ -4886,11 +4232,11 @@ int main(int argc, char *argv[])
             else
             {
                 fprintf(stderr, "krep: Error: Too many patterns specified (max %d)\n", MAX_PATTERN_LENGTH);
-                return 2;
+                goto done;
             }
             break;
 
-        case 258: // --color option
+        case OPT_COLOR: // --color option
             if (optarg == NULL || strcmp(optarg, "auto") == 0)
                 color_when = "auto";
             else if (strcmp(optarg, "always") == 0)
@@ -4900,20 +4246,19 @@ int main(int argc, char *argv[])
             else
             {
                 fprintf(stderr, "krep: Error: Invalid argument for --color: %s\n", optarg);
-                print_usage(argv[0]);
-                return 2;
+                goto done;
             }
             break;
-        case 'S': // --no-simd option
+        case OPT_NO_SIMD: // --no-simd option
             force_no_simd = true;
             break;
         case 'w': // Whole word
             params.whole_word = true;
             break;
-        case 256: // --gitignore
+        case OPT_GITIGNORE: // --gitignore
             use_gitignore = true;
             break;
-        case 257: // --algo
+        case OPT_ALGO: // --algo
             if (strcmp(optarg, "auto") == 0 || strcmp(optarg, "bm") == 0 ||
                 strcmp(optarg, "kmp") == 0 || strcmp(optarg, "bndm") == 0 ||
                 strcmp(optarg, "two") == 0)
@@ -4923,41 +4268,46 @@ int main(int argc, char *argv[])
             else
             {
                 fprintf(stderr, "krep: Error: Unknown algorithm '%s'. Valid options: auto, bm, kmp, bndm, two\n", optarg);
-                return 2;
+                goto done;
             }
             break;
-        case 259: // --json / --jsonl
+        case OPT_JSON: // --json / --jsonl
             output_mode = OUTPUT_JSONL;
             color_when = "never";
             break;
-        case 260: // --stats
+        case OPT_STATS: // --stats
             stats_enabled = true;
             break;
-        case 261: // --glob
+        case 'g': // --glob
             if (include_glob_count >= MAX_GLOB_PATTERNS)
             {
                 fprintf(stderr, "krep: Error: Too many --glob patterns (max %d)\n", MAX_GLOB_PATTERNS);
-                return 2;
+                goto done;
             }
+            if (optarg[0] != '!')
+                has_positive_glob = true;
             include_globs[include_glob_count++] = optarg;
             break;
-        case 262: // --exclude
+        case OPT_EXCLUDE: // --exclude
             if (exclude_glob_count >= MAX_GLOB_PATTERNS)
             {
                 fprintf(stderr, "krep: Error: Too many --exclude patterns (max %d)\n", MAX_GLOB_PATTERNS);
-                return 2;
+                goto done;
             }
             exclude_globs[exclude_glob_count++] = optarg;
             break;
-        case 263: // --hidden
+        case OPT_HIDDEN: // --hidden
             include_hidden = true;
             break;
         case '?': // Unknown option or missing argument from getopt
         default:  // Should not happen
-            print_usage(argv[0]);
-            return 2;
+            fputs("Try 'krep --help' for usage.\n", stderr);
+            goto done;
         }
     }
+
+    argc = operands + 1;
+    optind = 1;
 
     // --- Finalize Parameter Setup ---
 
@@ -4969,10 +4319,10 @@ int main(int argc, char *argv[])
     else if (strcmp(color_when, "never") == 0)
         color_output_enabled = false;
     else                                              // "auto" (default)
-        color_output_enabled = isatty(STDOUT_FILENO); // Enable only if stdout is a TTY
+        color_output_enabled = isatty(STDOUT_FILENO) && !getenv("NO_COLOR");
 
     // Get pattern argument(s)
-    if (num_patterns_found == 0)
+    if (!list_files && num_patterns_found == 0)
     {                      // No patterns from -e, -f, or -s
         if (optind < argc) // A non-option argument exists, this is the PATTERN
         {
@@ -4985,8 +4335,8 @@ int main(int argc, char *argv[])
         else // No pattern argument provided at all
         {
             fprintf(stderr, "krep: Error: PATTERN argument missing.\n");
-            print_usage(argv[0]);
-            return 2;
+            fputs("Try 'krep --help' for usage.\n", stderr);
+            goto done;
         }
     }
 
@@ -5001,90 +4351,39 @@ int main(int argc, char *argv[])
         params.pattern_len = params.pattern_lens[0];
     }
 
-    // Get target argument (file, directory, or string to search)
-    if (string_mode)
+    if (list_files && (num_patterns_found || files_with_matches_mode || files_without_match_mode ||
+                       count_only_flag || only_matching || quiet_mode))
     {
-        // In string mode, the next non-option argument is STRING_TO_SEARCH
-        if (optind < argc)
-        {
-            target_arg = argv[optind];
-            optind++;
-        }
-        else
-        {
-            // No non-option argument left for STRING_TO_SEARCH
-            fprintf(stderr, "krep: Error: STRING_TO_SEARCH argument missing for -s.\n");
-            for (size_t i = 0; i < num_patterns_found; ++i)
-            {
-                if (pattern_needs_free[i])
-                    free(pattern_args[i]);
-            }
-            print_usage(argv[0]);
-            return 2;
-        }
+        fputs("krep: --files accepts paths and traversal filters, without a search pattern or search mode\n", stderr);
+        goto done;
     }
-    else
+    if (null_paths && (output_mode == OUTPUT_JSONL || !(list_files || files_with_matches_mode || files_without_match_mode)))
     {
-        // Not string mode, target is FILE/DIRECTORY or stdin
-        if (optind < argc)
-        { // A non-option argument exists for file/directory
-            target_arg = argv[optind];
-            optind++;
-        }
-        else
-        {
-            // No file/directory specified.
-            // If a pattern was given and stdin is not a tty, input will be from stdin.
-            // target_arg remains NULL for stdin.
-            // If stdin is a tty, it's an error because no file/pipe is provided.
-            if (num_patterns_found > 0 && isatty(STDIN_FILENO) && !recursive_mode)
-            {
-                fprintf(stderr, "krep: Error: Target file/directory missing and no input from pipe/redirect.\n");
-                for (size_t i = 0; i < num_patterns_found; ++i)
-                {
-                    if (pattern_needs_free[i])
-                        free(pattern_args[i]);
-                }
-                print_usage(argv[0]);
-                return 2;
-            }
-            // If num_patterns_found == 0, error was already caught.
-            // If !isatty(STDIN_FILENO), target_arg is NULL (stdin).
-        }
+        fputs("krep: --null requires a plain-text path listing (-l, -L or --files)\n", stderr);
+        goto done;
     }
-
-    // Check for extra arguments
-    if (optind < argc)
+    if (string_mode && (recursive_mode || argc - optind != 1))
     {
-        fprintf(stderr, "krep: Error: Extra arguments provided ('%s'...). \n", argv[optind]);
-        print_usage(argv[0]);
-        return 2;
+        fputs("krep: -s PATTERN requires one string operand\n", stderr);
+        goto done;
     }
-
-    // Validate incompatible options
-    if (string_mode && recursive_mode)
-    {
-        fprintf(stderr, "krep: Error: Options -s (search string) and -r (recursive) cannot be used together.\n");
-        print_usage(argv[0]);
-        return 2;
-    }
-
     if (files_with_matches_mode && files_without_match_mode)
     {
-        fprintf(stderr, "krep: Error: --files-with-matches and --files-without-match cannot be used together.\n");
-        return 2;
+        fputs("krep: -l and -L cannot be combined\n", stderr);
+        goto done;
     }
-
-    if (recursive_mode && target_arg == NULL)
+    if (smart_case)
     {
-        target_arg = ".";
+        params.case_sensitive = false;
+        for (size_t i = 0; i < num_patterns_found; ++i)
+            if (strpbrk(pattern_args[i], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+                params.case_sensitive = true;
     }
 
     // Set final counting/tracking modes in params
     params.count_lines_mode = count_only_flag && !only_matching;  // -c only
-    params.count_matches_mode = count_only_flag && only_matching; // -co (internal concept, currently unused externally)
-    // Track positions unless only counting lines (-c without -o)
-    params.track_positions = !(count_only_flag && !only_matching);
+    params.count_matches_mode = count_only_flag && only_matching; // -co
+    params.track_positions = !count_only_flag;
 
     if (quiet_mode || files_with_matches_mode || files_without_match_mode)
     {
@@ -5098,76 +4397,49 @@ int main(int argc, char *argv[])
         stats_start_time = get_time();
     }
 
-    // If counting (-c) or printing only matches (-o), disable summary
-
-    // --- Execute Search ---
-    int exit_code = 1; // Default exit code: 1 (no match found)
-
-    if (string_mode)
-    {
-        // Search the provided string argument
-        exit_code = search_string(&params, target_arg);
-    }
-    else if (recursive_mode)
-    {
-        // Search recursively starting from the target directory
-        struct stat target_stat;
-        if (stat(target_arg, &target_stat) == -1)
-        {
-            fprintf(stderr, "krep: %s: %s\n", target_arg, strerror(errno));
-            return 2; // Target does not exist or other stat error
-        }
-        if (!S_ISDIR(target_stat.st_mode))
-        {
-            fprintf(stderr, "krep: %s: Is not a directory (required for -r)\n", target_arg);
-            return 2;
-        }
-        atomic_store(&global_match_found_flag, false); // Reset global flag
-        int errors = search_directory_recursive(target_arg, &params, thread_count);
-        if (errors > 0)
-        {
-            fprintf(stderr, "krep: Encountered %d errors during recursive search.\n", errors);
-            exit_code = 2; // Exit code 2 if errors occurred
-        }
-        else
-        {
-            exit_code = atomic_load(&global_match_found_flag) ? 0 : 1; // 0 if matches found, 1 otherwise
-        }
-    }
+    exit_code = 1;
+    query_storage_t storage = {0};
+    if (!list_files && !prepare_query(&params, &storage))
+        exit_code = 2;
+    else if (string_mode)
+        exit_code = search_string(&params, argv[optind]);
     else
-    { // Single target (file or stdin)
-        // If target_arg is NULL, it means stdin - set to "-" for consistency
-        if (target_arg == NULL)
-            target_arg = "-";
-
-        // search_file handles stdin internally if target_arg is "-"
-        struct stat target_stat;
-        // If not stdin, check if it's a directory without -r
-        if (strcmp(target_arg, "-") != 0 && stat(target_arg, &target_stat) == 0 && S_ISDIR(target_stat.st_mode))
-        {
-            fprintf(stderr, "krep: %s: Is a directory (use -r to search directories)\n", target_arg);
-            return 2;
-        }
-        // Call search_file (handles stdin via target_arg == "-")
-        exit_code = search_file(&params, target_arg, thread_count);
-    }
-
-    // Clean up thread pool before exiting
-    cleanup_global_thread_pool();
-
-    // Cleanup before exit - free any memory allocated for patterns read from file
-    if (num_patterns_found > 0)
     {
-        for (size_t i = 0; i < num_patterns_found; i++)
+        const char *default_path = ".";
+        struct stat input;
+        if (!list_files && !recursive_mode && optind == argc && fstat(STDIN_FILENO, &input) == 0 &&
+            (S_ISFIFO(input.st_mode) || S_ISREG(input.st_mode) || S_ISSOCK(input.st_mode)))
+            default_path = "-";
+
+        int count = optind == argc ? 1 : argc - optind;
+        for (int i = 0; i < count; ++i)
         {
-            if (pattern_needs_free[i] && pattern_args[i])
+            const char *path = optind == argc ? default_path : argv[optind + i];
+            int status = search_target(path, &params, thread_count);
+            if (status == 2 || (status == 0 && exit_code != 2))
+                exit_code = status;
+            if (quiet_mode && status == 0)
             {
-                free(pattern_args[i]);
+                exit_code = 0;
+                break;
             }
         }
     }
+    cleanup_global_thread_pool();
+    release_query(&storage);
 
-    print_stats_summary(exit_code);
+done:
+    for (size_t i = 0; i < num_patterns_found; ++i)
+        if (pattern_needs_free[i])
+            free(pattern_args[i]);
+
+    if (fflush(stdout) == EOF || ferror(stdout))
+    {
+        perror("krep: stdout");
+        exit_code = 2;
+    }
+    if (stats_start_time > 0)
+        print_stats_summary(exit_code);
 
     // Return the final exit code (0=match, 1=no match, 2=error)
     return exit_code;
@@ -5468,8 +4740,10 @@ thread_pool_t *thread_pool_init(int num_threads)
         if (pthread_create(&pool->threads[i], &thread_attr, thread_pool_worker, pool) != 0)
         {
             // Handle failure - stop and clean up
+            pthread_mutex_lock(&pool->queue_mutex);
             atomic_store(&pool->shutdown, true);
             pthread_cond_broadcast(&pool->queue_cond);
+            pthread_mutex_unlock(&pool->queue_mutex);
 
             // Wait for any started threads and clean up
             for (int j = 0; j < i; j++)
@@ -5790,80 +5064,127 @@ uint64_t memchr_short_search(const search_params_t *params,
 }
 
 #if KREP_USE_NEON || KREP_USE_SSE42 || KREP_USE_AVX2 || KREP_USE_AVX512
-// Compare two pattern bytes across a vector of candidate start positions.
-// Only candidates passing both filters reach memcmp. Every vector load and
-// verification is bounded by the number of complete patterns still available.
-static HOT_FUNCTION uint64_t simd_literal_search(const search_params_t *params,
-                                                 const char *text, size_t text_len,
-                                                 match_result_t *result)
+// Compile one pair filter for the widest supported ISA. memcpy permits unaligned
+// input and the loop bounds guarantee both vector loads fit in the haystack.
+#if KREP_USE_AVX512
+#define FILTER_WIDTH 64
+#elif KREP_USE_AVX2
+#define FILTER_WIDTH 32
+#else
+#define FILTER_WIDTH 16
+#endif
+typedef unsigned char byte_vector_t __attribute__((vector_size(FILTER_WIDTH)));
+
+static inline byte_vector_t pair_candidates(const char *text, size_t probe,
+                                            byte_vector_t first, byte_vector_t second,
+                                            unsigned char fold)
+{
+    byte_vector_t a, b;
+    memcpy(&a, text, sizeof(a));
+    memcpy(&b, text + probe, sizeof(b));
+    return ((a | fold) == first) & ((b | fold) == second);
+}
+
+static inline uint64_t candidate_mask(byte_vector_t hits)
+{
+#if KREP_USE_AVX512
+    return _mm512_movepi8_mask((__m512i)hits);
+#elif KREP_USE_AVX2
+    return (uint32_t)_mm256_movemask_epi8((__m256i)hits);
+#elif KREP_USE_SSE42
+    return (unsigned)_mm_movemask_epi8((__m128i)hits);
+#else
+#if defined(__AARCH64EL__) || (defined(__APPLE__) && defined(__aarch64__))
+    // Narrow adjacent comparison bytes into nibbles in a single instruction.
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
+#else
+    const uint8x16_t weights = {1, 2, 4, 8, 16, 32, 64, 128,
+                                1, 2, 4, 8, 16, 32, 64, 128};
+    const uint64x2_t sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(hits & weights)));
+    return vgetq_lane_u64(sums, 0) | (vgetq_lane_u64(sums, 1) << 8);
+#endif
+#endif
+}
+
+static inline bool literal_equals(const char *a, const char *b, size_t n, bool insensitive)
+{
+    return insensitive ? memory_equals_case_insensitive((const unsigned char *)a,
+                                                        (const unsigned char *)b, n)
+                       : memcmp(a, b, n) == 0;
+}
+
+static inline __attribute__((always_inline)) uint64_t
+search_literal_vectors(const search_params_t *params, const char *text, size_t text_len,
+                       match_result_t *result, bool insensitive)
 {
     const size_t length = params->pattern_len;
     if (params->max_count == 0 || length == 0 || text_len < length)
         return 0;
-    if (!params->case_sensitive)
-        return boyer_moore_search(params, text, text_len, result);
 
     const char *pattern = params->pattern;
     size_t probe = length - 1;
-    // Prefer a different byte when the first and last bytes are identical.
     while (probe > 1 && pattern[probe] == pattern[0])
         --probe;
     const size_t limit = text_len - length + 1;
+    const size_t width = sizeof(byte_vector_t);
+    // Folding bit 5 can admit punctuation pairs. Full verification below uses
+    // the same byte case table as the scalar algorithms.
+    unsigned char fold = insensitive ? 0x20 : 0;
+    const byte_vector_t zero = {0};
+    const byte_vector_t first = zero + (unsigned char)(pattern[0] | fold);
+    const byte_vector_t second = zero + (unsigned char)(pattern[probe] | fold);
     size_t pos = 0;
     uint64_t count = 0;
-
-#if KREP_USE_AVX512
-    const size_t width = 64;
-    const __m512i first = _mm512_set1_epi8(pattern[0]);
-    const __m512i second = _mm512_set1_epi8(pattern[probe]);
-#elif KREP_USE_AVX2
-    const size_t width = 32;
-    const __m256i first = _mm256_set1_epi8(pattern[0]);
-    const __m256i second = _mm256_set1_epi8(pattern[probe]);
-#elif KREP_USE_SSE42
-    const size_t width = 16;
-    const __m128i first = _mm_set1_epi8(pattern[0]);
-    const __m128i second = _mm_set1_epi8(pattern[probe]);
-#else
-    const size_t width = 16;
-    const uint8x16_t first = vdupq_n_u8((uint8_t)pattern[0]);
-    const uint8x16_t second = vdupq_n_u8((uint8_t)pattern[probe]);
-    const uint8_t bit_weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
-                                    1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t weights = vld1q_u8(bit_weights);
-#endif
+    size_t last_hit = 0;
 
     while (pos < limit && limit - pos >= width)
     {
         const size_t base = pos;
-        uint64_t mask;
-#if KREP_USE_AVX512
-        mask = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(text + base), first) &
-               _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(text + base + probe), second);
-#elif KREP_USE_AVX2
-        const __m256i a = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(text + base)), first);
-        const __m256i b = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(text + base + probe)), second);
-        mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(a, b));
-#elif KREP_USE_SSE42
-        const __m128i a = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(text + base)), first);
-        const __m128i b = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(text + base + probe)), second);
-        mask = (unsigned)_mm_movemask_epi8(_mm_and_si128(a, b));
-#else
-        const uint8x16_t a = vceqq_u8(vld1q_u8((const uint8_t *)(text + base)), first);
-        const uint8x16_t b = vceqq_u8(vld1q_u8((const uint8_t *)(text + base + probe)), second);
-        const uint8x16_t candidates = vandq_u8(vandq_u8(a, b), weights);
-        const uint64x2_t sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(candidates)));
-        mask = vgetq_lane_u64(sums, 0) | (vgetq_lane_u64(sums, 1) << 8);
-#endif
+        byte_vector_t hits = pair_candidates(text + base, probe, first, second, fold);
+        uint64_t mask = candidate_mask(hits);
+        if (!mask && pos - last_hit >= 256)
+        {
+            pos += width;
+            // Reject four vectors at a time across sparse regions. On a hit,
+            // resume the ordinary loop at the first unverified position.
+            while (limit - pos >= 4 * width)
+            {
+                const char *block = text + pos;
+                byte_vector_t any = pair_candidates(block, probe, first, second, fold)
+                                  | pair_candidates(block + width, probe, first, second, fold)
+                                  | pair_candidates(block + 2 * width, probe, first, second, fold)
+                                  | pair_candidates(block + 3 * width, probe, first, second, fold);
+                if (candidate_mask(any))
+                    break;
+                pos += 4 * width;
+            }
+            continue;
+        }
         while (mask)
         {
-            const size_t offset = base + (size_t)__builtin_ctzll(mask);
+            unsigned bit = (unsigned)__builtin_ctzll(mask);
+#if KREP_USE_NEON && (defined(__AARCH64EL__) || (defined(__APPLE__) && defined(__aarch64__)))
+            const size_t offset = base + bit / 4;
+            mask &= ~(UINT64_C(15) << bit);
+#else
+            const size_t offset = base + bit;
             mask &= mask - 1;
-            if (offset < pos || memcmp(text + offset, pattern, length) != 0)
+#endif
+            if (offset < pos)
+                continue;
+            // The vector already verified two distinct positions. For short
+            // exact literals at most one byte remains to check.
+            if (!insensitive && length <= 3)
+            {
+                if (length == 3 && text[offset + 3 - probe] != pattern[3 - probe])
+                    continue;
+            }
+            else if (!literal_equals(text + offset, pattern, length, insensitive))
                 continue;
             if (params->whole_word && !is_whole_word_match(text, text_len, offset, offset + length))
                 continue;
 
+            last_hit = offset;
             ++count;
             if (!params->count_lines_mode && params->track_positions && result)
                 match_result_add(result, offset, offset + length);
@@ -5886,8 +5207,8 @@ static HOT_FUNCTION uint64_t simd_literal_search(const search_params_t *params,
     // the preceding byte, and count mode cannot count the same line twice.
     while (pos < limit)
     {
-        if (text[pos] == pattern[0] && text[pos + probe] == pattern[probe] &&
-            memcmp(text + pos, pattern, length) == 0 &&
+        if (((text[pos] ^ pattern[0]) & ~fold) == 0 &&
+            literal_equals(text + pos, pattern, length, insensitive) &&
             (!params->whole_word || is_whole_word_match(text, text_len, pos, pos + length)))
         {
             ++count;
@@ -5904,6 +5225,13 @@ static HOT_FUNCTION uint64_t simd_literal_search(const search_params_t *params,
             ++pos;
     }
     return count;
+}
+static HOT_FUNCTION uint64_t simd_literal_search(const search_params_t *p, const char *t,
+                                                size_t n, match_result_t *r)
+{
+    if (p->case_sensitive)
+        return search_literal_vectors(p, t, n, r, false);
+    return search_literal_vectors(p, t, n, r, true);
 }
 #endif
 

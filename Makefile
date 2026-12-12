@@ -1,6 +1,6 @@
 # krep - A high-performance string search utility
 # Author: Davide Santangelo
-# Version: 3.1.0
+# Version: 4.0.0
 
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
@@ -21,9 +21,9 @@ ARCH := $(shell uname -m)
 
 ifeq ($(ARCH), x86_64)
 ifneq ($(PORTABLE),1)
-    # Check for AVX-512 support (Linux: /proc/cpuinfo, macOS: sysctl)
-    HAS_AVX512 := $(shell (grep -q avx512f /proc/cpuinfo 2>/dev/null && echo 1) || \
-                          (sysctl -n machdep.cpu.features 2>/dev/null | grep -q AVX512F && echo 1) || \
+    # The byte filter uses both AVX-512F and AVX-512BW.
+    HAS_AVX512 := $(shell (grep -qw avx512bw /proc/cpuinfo 2>/dev/null && echo 1) || \
+                          (sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX512BW && echo 1) || \
                           echo 0)
     # Check for AVX2 support
     HAS_AVX2 := $(shell (grep -q avx2 /proc/cpuinfo 2>/dev/null && echo 1) || \
@@ -36,19 +36,10 @@ ifneq ($(PORTABLE),1)
         CFLAGS += -mavx512f -mavx512bw -msse4.2 -mavx2
     else ifeq ($(HAS_AVX2), 1)
         CFLAGS += -mavx2 -msse4.2
-    else
-        # Fallback to SSE4.2 which is widely supported on x86_64
-        CFLAGS += -msse4.2
     endif
 endif
-else ifeq ($(ARCH), arm64)
-    # Enable NEON for arm64 (Apple Silicon, etc.)
-    CFLAGS += -D__ARM_NEON
-    # Note: GCC might enable NEON automatically on arm64, but explicit flag is safer
-else ifeq ($(ARCH), aarch64)
-    # Enable NEON for aarch64 Linux
-    CFLAGS += -D__ARM_NEON
 endif
+# SSE2 on x86-64 and NEON on AArch64 are selected by compiler target macros.
 
 # Source files
 SRCS = krep.c aho_corasick.c
@@ -98,6 +89,7 @@ test-directory: test_directory
 test-cli: $(TARGET)
 	bash test/test_cli_v3.sh
 	python3 test/test_cli_v31.py
+	python3 test/test_cli_v4.py
 
 ci: all test test-directory test-cli
 
